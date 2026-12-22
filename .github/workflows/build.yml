@@ -56,7 +56,7 @@ jobs:
           test -f "$APP/AppIcon60x60@2x.png"
           test -f "$APP/AppIcon60x60@3x.png"
           echo "Loose GBox icon PNGs present"
-          IPA_NAME="CMD-unsigned-1.1.0.ipa"
+          IPA_NAME="CMD-unsigned-1.2.0.ipa"
           rm -rf Payload "$IPA_NAME"
           mkdir Payload
           cp -R "$APP" Payload/
@@ -67,16 +67,22 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: CMD-unsigned-ipa
-          path: CMD-unsigned-1.1.0.ipa
+          path: CMD-unsigned-1.2.0.ipa
 
       - name: Publish release with IPA
         uses: softprops/action-gh-release@v2
         with:
           tag_name: cmd-latest
-          name: CMD 1.1.0（未簽署 IPA）
+          name: CMD 1.2.0（未簽署 IPA）
           body: |
-            ChaiCMD 1.1.0 未簽署 IPA，由 GitHub Actions 自動建置。
-            下載 CMD-unsigned-1.1.0.ipa 後以個人憑證簽署安裝（個人自用）。
+            ChaiCMD 1.2.0 未簽署 IPA，由 GitHub Actions 自動建置。
+            下載 CMD-unsigned-1.2.0.ipa 後以個人憑證簽署安裝（個人自用）。
+
+            1.2.0：新增 App 內建鎖（Face ID／裝置密碼解鎖）與記住密碼
+            自動重連 — 首次驗證成功後密碼存入 iOS Keychain，之後開啟
+            App 解鎖即自動連線並帶入密碼；連線、建立視窗與送出指令
+            等待回應時都有轉圈指示。視窗類型簡化為 CMD 與
+            PowerShell 兩種，一律以 agent 自身權限開啟。
 
             1.1.0：終端機改為行模式輸入 — 打字先在本機編輯，按 Enter
             才送出；多行指令會先在手機端確認，再逐行送出（等電腦跑
@@ -84,10 +90,11 @@ jobs:
             Tab、Ctrl+C、Ctrl+Z、指令歷史、換行、收起鍵盤）。
 
             手機端遠端 CMD App：連上家中電腦的 agent 後，手機上就是
-            電腦的 CMD / PowerShell 視窗（四種：CMD、PowerShell 與
-            兩者的管理員版），可多視窗切換；工作階段活在電腦端，
+            電腦的 CMD / PowerShell 視窗（CMD、PowerShell 兩種），
+            可多視窗切換；工作階段活在電腦端，
             App 被滑掉或斷線後重連，agent 會補送輸出緩衝接回最新
-            進度。連線密碼由電腦端驗證，App 不儲存密碼。
+            進度。連線密碼由電腦端驗證；首次驗證成功後存入 iOS
+            Keychain，由 App 內建鎖保護，之後自動帶入。
             對接協定見 repo 內的 PROTOCOL.md（PC agent 為第二階段）。
-          files: CMD-unsigned-1.1.0.ipa
+          files: CMD-unsigned-1.2.0.ipa
           target_commitish: main
