@@ -52,6 +52,63 @@ final class SessionWindow: ObservableObject, Identifiable {
     /// content instead of duplicating it (see PROTOCOL.md).
     private(set) var hasReceivedOutput = false
 
+    // MARK: Startup answer gate (PowerShell, 1.3.4)
+    //
+    // At a PowerShell session's start, the far end asks the terminal
+    // questions: ConPTY's opening handshake (primary DA `ESC[c`,
+    // status `ESC[5n`) and PSReadLine's own cursor-position query
+    // (`ESC[6n`). SwiftTerm answers them as it processes the leading
+    // output — through the SAME TerminalViewDelegate.send channel as
+    // the user's keystrokes (Terminal.sendResponse in SwiftTerm
+    // 1.99.6 funnels into tdel.send), so the app cannot tell an
+    // answer from a key by origin, only by shape. The answers are
+    // generated late relative to the handshake (the view is still
+    // being created / the output arrives in chunks), so by the time
+    // they reach the PTY the asker has stopped waiting and they sit
+    // in the console input queue, to be drained by PSReadLine's
+    // first ReadLine as editing keys. Its escape parsing eats most
+    // of each sequence as key chords (a cursor-position report reads
+    // as F3 / character search, for example), and the residue is
+    // submitted as a command: the CommandNotFoundException for an
+    // invisible few-character "term" at line 1 char 1, three or
+    // four times in a row — once per startup answer — then never
+    // again, because no more questions are asked. cmd.exe performs
+    // no such startup query, which is why only PowerShell windows
+    // ever showed it.
+    //
+    // The gate: while it is active, TerminalViewWrapper's send
+    // drops chunks whose bytes match a known terminal-answer shape
+    // (see TerminalViewWrapper.Coordinator.isTerminalAnswer). Real
+    // keystrokes are never answer-shaped and pass instantly, and
+    // the function bar / paste paths do not go through that
+    // delegate at all, so nothing the user does is delayed or lost.
+    // Dropping the answers is safe: ConPTY only waits a short while
+    // for its handshake replies before proceeding, and on the user's
+    // machine the corruption itself proves PSReadLine was already
+    // in line-editing mode — not blocked on a reply — when the late
+    // answers arrived.
+    //
+    // The gate is armed at every moment the terminal (re)processes
+    // a session's leading output: the first output chunk ever, a
+    // fresh view being rebuilt from the local buffer (attachView),
+    // and clearScreen() ahead of an agent replay. It ends early
+    // once a prompt has been seen in the output, plus a short
+    // settle for answers generated while the prompt chunk itself is
+    // being processed; a hard cap ends it regardless.
+    private var answerGateUntil: Date = .distantPast
+    private static let answerGateDuration: TimeInterval = 8
+    private static let answerGatePromptSettle: TimeInterval = 0.8
+
+    /// True while terminal-generated answers must be kept out of
+    /// this session's input (PowerShell sessions only — see above).
+    var isStartupAnswerGateActive: Bool {
+        session.shell == .powershell && Date() < answerGateUntil
+    }
+
+    private func armStartupAnswerGate() {
+        answerGateUntil = Date().addingTimeInterval(Self.answerGateDuration)
+    }
+
     /// Output bytes received but not yet fed into the attached terminal
     /// view because the user is actively scrolling (1.3.2). While a
     /// scroll drag or its deceleration coast is in progress, every byte
@@ -182,6 +239,12 @@ final class SessionWindow: ObservableObject, Identifiable {
             // received so far. (The same instance re-attaching still
             // holds its content and must not be fed twice.)
             fedView = view
+            // The rebuild re-processes the session's leading output,
+            // including any startup queries stored in it, and the
+            // view will answer them again: arm the answer gate
+            // BEFORE the feed below so those answers are dropped
+            // (1.3.4, see isStartupAnswerGateActive).
+            armStartupAnswerGate()
             // The rebuild covers everything ever received, including
             // anything still waiting in the scroll gate.
             pendingViewBytes.removeAll()
@@ -215,6 +278,13 @@ final class SessionWindow: ObservableObject, Identifiable {
 
     func feed(_ bytes: ArraySlice<UInt8>) {
         guard !bytes.isEmpty else { return }
+        // The session's first-ever output starts the window in
+        // which the startup questions are processed and answered:
+        // arm the answer gate before this chunk reaches the view
+        // (1.3.4).
+        if !hasReceivedOutput {
+            armStartupAnswerGate()
+        }
         // Any output at all means the PC responded to the last input.
         isAwaitingResponse = false
         hasReceivedOutput = true
@@ -482,6 +552,10 @@ final class SessionWindow: ObservableObject, Identifiable {
     /// re-attach so the agent's scrollback replay starts from a blank
     /// terminal and reads as one continuous, up-to-date stream.
     func clearScreen() {
+        // A replay follows this clear, and the replayed leading
+        // output makes the view answer the startup queries again:
+        // arm the answer gate for it (1.3.4).
+        armStartupAnswerGate()
         localBuffer.removeAll()
         recentRawText = ""
         // The detection tail must only contain post-replay output.
@@ -581,6 +655,20 @@ final class SessionWindow: ObservableObject, Identifiable {
             outputTail = String(outputTail.suffix(outputTailLimit))
         }
         lastOutputAt = Date()
+        // Answer gate early release (1.3.4): the first prompt in
+        // the output means the startup burst has been printed; the
+        // only answers still to come are ones generated while the
+        // view processes this very chunk, so end the gate after a
+        // short settle instead of running out the full cap. This
+        // only ever shortens the gate, never extends it.
+        if isStartupAnswerGateActive,
+           let line = currentLastLine(),
+           Self.isPromptLine(line) {
+            let settleEnd = Date().addingTimeInterval(Self.answerGatePromptSettle)
+            if settleEnd < answerGateUntil {
+                answerGateUntil = settleEnd
+            }
+        }
         guard lineInFlight else { return }
         activitySeen = true
         scheduleQuietCheck()

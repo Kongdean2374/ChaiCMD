@@ -80,6 +80,22 @@ import SwiftTerm
 /// selected tab), so the dismissal does not hinge on an update
 /// pass being scheduled.
 ///
+/// Startup answers (1.3.4): a new PowerShell window opened with
+/// three or four CommandNotFoundExceptions for an invisible term
+/// already on screen. At a PowerShell session's start the far end
+/// asks the terminal questions (ConPTY's DA/status handshake,
+/// PSReadLine's cursor-position query); SwiftTerm answers them
+/// through this delegate's send — the same channel as keystrokes —
+/// and because the answers are generated while the view and the
+/// output pipeline are still spinning up, they arrive after the
+/// asker stopped waiting and are drained by PSReadLine's first
+/// ReadLine as editing keys, whose residue is what got executed.
+/// cmd.exe asks nothing at startup, so CMD windows never showed
+/// it. The fix is shape-based, not time-based filtering of input:
+/// during SessionWindow's startup answer gate, send() drops only
+/// chunks matching a known terminal-answer shape (see
+/// Coordinator.isTerminalAnswer); everything else passes instantly.
+///
 /// Selection (1.3.2): SwiftTerm 1.99.6's built-in selection was
 /// checked against its source and cannot deliver the iOS-native
 /// copy experience: its long-press (0.7 s) only opens a menu via
@@ -297,6 +313,24 @@ struct TerminalViewWrapper: UIViewRepresentable {
         // MARK: TerminalViewDelegate
 
         func send(source: TerminalView, data: ArraySlice<UInt8>) {
+            // 1.3.4: while a PowerShell session's startup answer
+            // gate is active (see SessionWindow), drop chunks that
+            // are unambiguously terminal-generated ANSWERS to the
+            // startup questions (ConPTY's DA/status handshake,
+            // PSReadLine's cursor-position query, focus reports).
+            // SwiftTerm funnels those answers through this very
+            // delegate (Terminal.sendResponse -> tdel.send), and
+            // delivered late they land in PSReadLine's first
+            // ReadLine as editing keys and surface as executed
+            // garbage commands. The matcher below only recognises
+            // answer shapes — a real keystroke (single keys, IME
+            // text, key encodings like ESC[A or ESC[OR) can never
+            // equal one — so user input is neither dropped nor
+            // delayed, in the gate or out of it.
+            if window.isStartupAnswerGateActive,
+               Self.isTerminalAnswer(data) {
+                return
+            }
             // Live mode: keystrokes (and IME commits, and the library
             // menu's Paste) go to the agent verbatim. A CR in the
             // stream means the user submitted a line: light the
@@ -305,6 +339,80 @@ struct TerminalViewWrapper: UIViewRepresentable {
                 window.markAwaitingResponse()
             }
             client.sendInput(sessionID: window.session.id, bytes: data)
+        }
+
+        /// Whether a delegate chunk is a terminal-generated answer
+        /// to a host query, as opposed to user input. The shapes are
+        /// exactly the ones SwiftTerm 1.99.6's sendResponse call
+        /// sites produce (Terminal.swift: cmdSendDeviceAttributes,
+        /// cmdDeviceStatus, the DECRQM handler, the Kitty keyboard
+        /// query handler, XTWINOPS reports, OSC colour reports, DCS
+        /// request replies, and setTerminalFocus for focus reports):
+        ///   ESC [ I / ESC [ O            focus in / out (mode 1004)
+        ///   ESC [ ?65;…c                 primary device attributes
+        ///   ESC [ >65;…c                 secondary device attributes
+        ///   ESC [ 0n                     DSR "terminal OK"
+        ///   ESC [ r;cR                   cursor position report
+        ///   ESC [ ?…n / ESC [ ?…;…;1R    DEC status reports
+        ///   ESC [ …$y                    mode report (DECRQM reply)
+        ///   ESC [ ?…u                    Kitty keyboard flags reply
+        ///   ESC [ d;…t                   window size reports
+        ///   ESC ] …                      OSC replies (colours, …)
+        ///   ESC P …                      DCS replies (termcap, …)
+        /// User-originated chunks never match: typed text does not
+        /// begin with these sequences, and the library's key
+        /// encodings end in other finals (arrows ~A/B/C/D, F-keys
+        /// ~ or letters like ESC[OR for F3 — no ';' parameter, so
+        /// the CPR shape does not claim it).
+        static func isTerminalAnswer(_ data: ArraySlice<UInt8>) -> Bool {
+            let b = [UInt8](data)
+            guard b.count >= 3, b[0] == 0x1B else { return false }
+            // Focus reports are the only three-byte answers.
+            if b == [0x1B, 0x5B, 0x49] || b == [0x1B, 0x5B, 0x4F] {
+                return true // ESC [ I / ESC [ O
+            }
+            switch b[1] {
+            case 0x5D, 0x50: // ']' OSC reply, 'P' DCS reply
+                return true
+            case 0x5B: // '[' CSI reply
+                return isCSIAnswer(b)
+            default:
+                return false
+            }
+        }
+
+        private static func isCSIAnswer(_ b: [UInt8]) -> Bool {
+            var i = 2
+            var prefix: UInt8 = 0
+            if i < b.count, b[i] == 0x3F || b[i] == 0x3E { // '?' or '>'
+                prefix = b[i]
+                i += 1
+            }
+            let paramStart = i
+            while i < b.count,
+                  (0x30...0x39).contains(b[i]) || b[i] == 0x3B { // 0-9 ;
+                i += 1
+            }
+            let params = b[paramStart..<i]
+            // DECRQM reply: parameters, then "$y".
+            if i + 1 < b.count, b[i] == 0x24, b[i + 1] == 0x79 {
+                return true
+            }
+            guard i == b.count - 1 else { return false }
+            switch b[i] {
+            case 0x63: // 'c' — device attributes (DA1 / DA2)
+                return true
+            case 0x6E: // 'n' — status reports: ESC[0n, ESC[?10n, …
+                return prefix == 0x3F || params.elementsEqual([0x30])
+            case 0x52: // 'R' — cursor position: ESC[r;cR, ESC[?r;c;1R
+                return params.contains(0x3B)
+            case 0x75: // 'u' — Kitty keyboard flags: ESC[?flags u
+                return prefix == 0x3F
+            case 0x74: // 't' — window reports: ESC[8;r;ct, ESC[4;h;wt
+                return params.contains(0x3B)
+            default:
+                return false
+            }
         }
 
         func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
