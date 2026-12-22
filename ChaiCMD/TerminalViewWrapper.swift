@@ -19,24 +19,35 @@ import SwiftTerm
 /// see AgentClient for why forwarding every intermediate size of a
 /// keyboard animation destroys scrollback on the PC side.
 ///
-/// Selection (1.3.0): SwiftTerm's built-in touch flow has no
-/// long-press-drag entry point (its long-press only opens a menu, and
-/// its selection pan gesture is installed only after a selection
-/// already exists, seeded by word or by whole row), so this wrapper
-/// adds its own long-press drag recogniser on top of the library's
-/// public selection API:
-///   - press and drag: setSelectionRange() with character granularity
-///     (the library's setSelection puts the selection in character
-///     mode and renders/copies like a user-made selection);
-///   - release after a drag: showStandardContextMenu(at:) presents
-///     the library's standard menu (Copy / Paste / Select All);
-///   - a plain tap clears the selection (the library's own tap
-///     handling does this too; doing it here as well keeps the
-///     behaviour identical when the tap lands on our recogniser).
-/// While a selection drag is in progress the scroll view's pan
-/// gesture is disabled, so the drag extends the selection instead of
-/// scrolling; a drag that starts moving before the long-press
-/// threshold scrolls as usual.
+/// Focus (1.3.1 hotfix): 1.3.0 shipped with NO app code path that
+/// ever calls becomeFirstResponder — focus was left entirely to
+/// SwiftTerm's internal tap handling, and on a real device the
+/// keyboard never appeared at all. That handler
+/// (iOSTerminalView.singleTap in SwiftTerm 1.99.6) does not focus
+/// unconditionally: a tap that its link detection claims is routed
+/// to requestOpenLink and returns BEFORE the focus branch, and with
+/// the defaults (linkReporting .implicit, touchLinkActivation .tap)
+/// a finger tap runs implicit URL detection over the tapped text.
+/// A CMD screen is mostly paths and dotted version strings, and
+/// this app's requestOpenLink is a deliberate no-op — so the taps
+/// were consumed with no visible effect and no keyboard. The fix
+/// asks for focus explicitly, at this layer:
+///   - the wrapper's own tap recogniser calls
+///     becomeFirstResponder() on the active window's terminal;
+///   - entering a window (the inactive -> active edge in
+///     updateUIView) summons the keyboard once, after layout
+///     settles;
+///   - touchLinkActivation is set to .none, so a tap on
+///     link-detected text focuses / shows the menu like a tap on
+///     any other text (the library's documented behaviour for
+///     .none) instead of being routed away.
+///
+/// Selection (1.3.1): the 1.3.0 custom long-press-drag selection
+/// layer is REMOVED. Selection is SwiftTerm's built-in flow again —
+/// its own long-press opens the context menu, Select seeds a
+/// selection, and the range is then adjusted with the library's
+/// selection gesture (the native start/end handles) before Copy.
+/// Nothing in this wrapper touches the selection anymore.
 struct TerminalViewWrapper: UIViewRepresentable {
     let window: SessionWindow
     let client: AgentClient
@@ -74,36 +85,31 @@ struct TerminalViewWrapper: UIViewRepresentable {
         // hijack pans away from local scrolling and selection.
         view.isScrollEnabled = true
         view.allowMouseReporting = false
+        // Taps must focus, never detour into link handling (see the
+        // type comment): with the default touchLinkActivation (.tap),
+        // a tap on text the implicit detector reads as a link goes to
+        // requestOpenLink instead of focusing.
+        view.touchLinkActivation = .none
         // The function bar replaces SwiftTerm's own accessory view.
         // inputView is deliberately NOT touched: the real keyboard is
         // the input surface in live mode.
         context.coordinator.terminalView = view
+        context.coordinator.isActive = isActive
         view.inputAccessoryView = context.coordinator.makeFunctionBar()
 
-        // Tap: clear an active selection. cancelsTouchesInView is
-        // false so the terminal's own tap handling (focus, its own
-        // selection dismissal) is unaffected. The tap deliberately
-        // does NOT resign first responder — in live mode the keyboard
-        // is dismissed with the bar's 收起鍵盤 button, not by tapping.
+        // Tap: ask for focus ourselves (see the type comment for why
+        // the library's tap-to-focus cannot be relied on).
+        // cancelsTouchesInView is false so the terminal's own tap
+        // handling (its menu, its selection dismissal) is unaffected.
+        // The tap deliberately does NOT resign first responder — in
+        // live mode the keyboard is dismissed with the bar's
+        // 收起鍵盤 button, not by tapping.
         let tap = UITapGestureRecognizer(
             target: context.coordinator,
             action: #selector(Coordinator.terminalTapped(_:))
         )
         tap.cancelsTouchesInView = false
         view.addGestureRecognizer(tap)
-
-        // Long-press drag: character-granular selection (see the type
-        // comment). 0.4s is below the library's own 0.7s long-press,
-        // so a drag that starts moving in time also fails the
-        // library's recogniser by movement and its menu never pops
-        // mid-drag.
-        let longPress = UILongPressGestureRecognizer(
-            target: context.coordinator,
-            action: #selector(Coordinator.selectionLongPress(_:))
-        )
-        longPress.minimumPressDuration = 0.4
-        longPress.allowableMovement = 10
-        view.addGestureRecognizer(longPress)
 
         window.attachView(view)
         return view
@@ -112,13 +118,30 @@ struct TerminalViewWrapper: UIViewRepresentable {
     func updateUIView(_ uiView: TerminalView, context: Context) {
         context.coordinator.window = window
         context.coordinator.onMultiLinePaste = onMultiLinePaste
+        context.coordinator.isActive = isActive
         context.coordinator.refreshPasteButton()
-        // A hidden window must not keep the responder chain (and the
-        // keyboard). The active window's focus is left alone: tapping
-        // it focuses, the bar's 收起鍵盤 dismisses.
-        if !isActive, uiView.isFirstResponder {
+        if isActive {
+            // Entering a window summons the keyboard — once, on the
+            // inactive -> active edge, after layout settles (the
+            // Phosphor client's lesson: becomeFirstResponder during
+            // the layout pass itself can be dropped). Deliberately
+            // NOT on every update: a later update pass must never
+            // undo a deliberate 收起鍵盤.
+            if !context.coordinator.wasActive,
+               uiView.window != nil, !uiView.isFirstResponder {
+                DispatchQueue.main.async {
+                    if context.coordinator.isActive,
+                       uiView.window != nil, !uiView.isFirstResponder {
+                        uiView.becomeFirstResponder()
+                    }
+                }
+            }
+        } else if uiView.isFirstResponder {
+            // A hidden window must not keep the responder chain (and
+            // the keyboard).
             uiView.resignFirstResponder()
         }
+        context.coordinator.wasActive = isActive
     }
 
     static func dismantleUIView(_ uiView: TerminalView, coordinator: Coordinator) {
@@ -139,16 +162,13 @@ struct TerminalViewWrapper: UIViewRepresentable {
         private var toastWorkItem: DispatchWorkItem?
         private var pasteboardObserverInstalled = false
 
-        /// Last grid size reported by sizeChanged, for turning touch
-        /// points into buffer cells during a selection drag.
-        private var lastCols: Int
-        private var lastRows: Int
-
-        // Selection drag state.
-        private var selectionAnchor: Position?
-        private var selectionLastCell: Position?
-        private var selectionDragMoved = false
-        private var selectionBeganAt: Date?
+        /// Whether this wrapper's window is the visible (entered)
+        /// one. Maintained by makeUIView/updateUIView; the tap
+        /// handler and the entry-focus edge trigger key off it.
+        var isActive = false
+        /// The isActive value seen by the previous updateUIView, so
+        /// updateUIView can edge-trigger the entry focus.
+        var wasActive = false
 
         init(
             window: SessionWindow,
@@ -158,98 +178,23 @@ struct TerminalViewWrapper: UIViewRepresentable {
             self.window = window
             self.client = client
             self.onMultiLinePaste = onMultiLinePaste
-            self.lastCols = window.lastCols
-            self.lastRows = window.lastRows
         }
 
-        // MARK: Tap / selection gestures
+        // MARK: Tap (focus)
 
         @objc func terminalTapped(_ sender: UITapGestureRecognizer) {
             guard let view = sender.view as? TerminalView else { return }
-            if view.hasActiveSelection {
-                view.clearSelection()
+            // 1.3.1: the app asks for focus itself (see the type
+            // comment for why the library's tap-to-focus cannot be
+            // relied on). This recogniser is independent of the
+            // library's policy branches, so a tap on the active
+            // window's terminal always raises the keyboard. The
+            // selection is NOT touched here: clearing it is the
+            // library's own tap handling's job, and selection as a
+            // whole is the library's built-in flow again.
+            if isActive, !view.isFirstResponder {
+                view.becomeFirstResponder()
             }
-        }
-
-        @objc func selectionLongPress(_ gesture: UILongPressGestureRecognizer) {
-            guard let view = gesture.view as? TerminalView else { return }
-            let point = gesture.location(in: view)
-            switch gesture.state {
-            case .began:
-                selectionAnchor = bufferCell(for: point, in: view)
-                selectionLastCell = selectionAnchor
-                selectionDragMoved = false
-                selectionBeganAt = Date()
-                // The drag belongs to the selection, not to scrolling.
-                view.panGestureRecognizer.isEnabled = false
-                if let anchor = selectionAnchor {
-                    applySelection(from: anchor, to: anchor, in: view)
-                }
-            case .changed:
-                guard let anchor = selectionAnchor,
-                      let cell = bufferCell(for: point, in: view)
-                else { return }
-                if cell != selectionLastCell {
-                    selectionLastCell = cell
-                    selectionDragMoved = true
-                    applySelection(from: anchor, to: cell, in: view)
-                }
-            case .ended:
-                view.panGestureRecognizer.isEnabled = true
-                let heldSeconds = selectionBeganAt.map {
-                    Date().timeIntervalSince($0)
-                } ?? 0
-                // Show the standard menu when the drag actually picked
-                // a range. A hold-still release also gets the menu —
-                // unless the library's own 0.7s long-press already
-                // showed it (held >= ~0.65s), in which case a second
-                // menu would just pop twice.
-                if view.hasActiveSelection,
-                   selectionDragMoved || heldSeconds < 0.65 {
-                    view.showStandardContextMenu(at: point)
-                }
-                selectionAnchor = nil
-                selectionBeganAt = nil
-            case .cancelled, .failed:
-                view.panGestureRecognizer.isEnabled = true
-                selectionAnchor = nil
-                selectionBeganAt = nil
-            default:
-                break
-            }
-        }
-
-        /// Convert a point in the terminal view's (content) coordinates
-        /// to a buffer cell. The view is a scroll view, so gesture
-        /// locations are already in content space where y maps 1:1 to
-        /// buffer rows — the same convention SwiftTerm's own tap hit
-        /// test uses. Cell size comes from the view's optimal frame
-        /// size divided by the current grid. The library clamps the
-        /// resulting positions to the buffer in setSelectionRange.
-        private func bufferCell(for point: CGPoint, in view: TerminalView) -> Position? {
-            let cols = max(lastCols, 1)
-            let rows = max(lastRows, 1)
-            let optimal = view.getOptimalFrameSize()
-            guard optimal.width > 0, optimal.height > 0 else { return nil }
-            let cellWidth = optimal.width / CGFloat(cols)
-            let cellHeight = optimal.height / CGFloat(rows)
-            guard cellWidth > 0, cellHeight > 0 else { return nil }
-            let col = max(0, Int(point.x / cellWidth))
-            let row = max(0, Int(point.y / cellHeight))
-            return Position(col: col, row: row)
-        }
-
-        /// Select the character range between two cells (either drag
-        /// direction). setSelectionRange's end is exclusive, so the
-        /// end is one column past the last selected cell; the library
-        /// clamps it at the buffer edge.
-        private func applySelection(from a: Position, to b: Position, in view: TerminalView) {
-            let lo = Position.compare(a, b) == .after ? b : a
-            let hi = Position.compare(a, b) == .after ? a : b
-            view.setSelectionRange(
-                start: lo,
-                end: Position(col: hi.col + 1, row: hi.row)
-            )
         }
 
         // MARK: TerminalViewDelegate
@@ -266,8 +211,6 @@ struct TerminalViewWrapper: UIViewRepresentable {
         }
 
         func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
-            lastCols = newCols
-            lastRows = newRows
             // AgentClient coalesces: during a keyboard animation this
             // fires for every intermediate layout pass, and only the
             // settled size is forwarded to the agent.
