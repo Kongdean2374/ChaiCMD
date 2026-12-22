@@ -111,6 +111,20 @@ struct ContentView: View {
                 .tabItem { Label("連線", systemImage: "network") }
                 .tag(AppTab.connection)
         }
+        // 1.3.3: switching away from the terminal tab dismisses the
+        // terminal keyboard, driven by the tab change itself. The
+        // terminal views stay mounted inside their tab (that is what
+        // keeps window switching lossless), so without this the same
+        // first responder — and its keyboard — followed the user onto
+        // the History / Connection tabs. Switching back re-summons
+        // the keyboard for the still-entered window through the
+        // wrapper's isActive edge (TerminalTabView keys isActive off
+        // selectedTab too).
+        .onChange(of: selectedTab) { _, newTab in
+            if newTab != .terminal {
+                client.dismissTerminalKeyboard()
+            }
+        }
         .sheet(isPresented: passwordPromptPresented) {
             PasswordPromptView(
                 client: client,

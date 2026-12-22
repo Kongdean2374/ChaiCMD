@@ -58,6 +58,28 @@ import SwiftTerm
 ///     Coordinator.isBlankAreaTap for the exact rules;
 ///   - the function bar's 收起鍵盤 button still dismisses too.
 ///
+/// Keyboard ownership (1.3.3): through 1.3.2 the wrapper's
+/// isActive meant "window.id == activeWindowID", and
+/// AgentClient.exitToGrid() clears only enteredWindowID — so on
+/// returning to the grid isActive stayed true, updateUIView's
+/// resign branch (the else under `if isActive`) was unreachable,
+/// and the terminal kept first responder under the grid overlay.
+/// The keyboard and the function bar are window-level surfaces:
+/// they rendered above the grid, and grid taps never reach the
+/// terminal, so nothing on screen could dismiss them (the user's
+/// screenshots show exactly that). The fix makes isActive mean
+/// "entered AND on the terminal tab" (TerminalTabView computes it
+/// from enteredWindowID and the selected tab), so leaving a window
+/// — for the grid or for another tab — flips it false and this
+/// updateUIView resigns; entering flips it true and the 1.3.1
+/// entry edge summons the keyboard, including when returning to
+/// the terminal tab with a window still entered. As a second,
+/// explicit path, the navigation changes themselves call
+/// AgentClient.dismissTerminalKeyboard() from onChange handlers
+/// (TerminalTabView for enteredWindowID, ContentView for the
+/// selected tab), so the dismissal does not hinge on an update
+/// pass being scheduled.
+///
 /// Selection (1.3.2): SwiftTerm 1.99.6's built-in selection was
 /// checked against its source and cannot deliver the iOS-native
 /// copy experience: its long-press (0.7 s) only opens a menu via
@@ -168,6 +190,12 @@ struct TerminalViewWrapper: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: TerminalView, coordinator: Coordinator) {
+        // 1.3.3: a dismantled view must not take the keyboard with
+        // it — closing the entered window removes its view while it
+        // may still be first responder.
+        if uiView.isFirstResponder {
+            uiView.resignFirstResponder()
+        }
         coordinator.window.detachView(uiView)
     }
 
@@ -185,9 +213,11 @@ struct TerminalViewWrapper: UIViewRepresentable {
         private var toastWorkItem: DispatchWorkItem?
         private var pasteboardObserverInstalled = false
 
-        /// Whether this wrapper's window is the visible (entered)
-        /// one. Maintained by makeUIView/updateUIView; the tap
-        /// handler and the entry-focus edge trigger key off it.
+        /// Whether this wrapper's window owns the keyboard: it is
+        /// the entered window and the terminal tab is selected
+        /// (1.3.3 — see the type comment). Maintained by
+        /// makeUIView/updateUIView; the tap handler and the
+        /// entry-focus edge trigger key off it.
         var isActive = false
         /// The isActive value seen by the previous updateUIView, so
         /// updateUIView can edge-trigger the entry focus.

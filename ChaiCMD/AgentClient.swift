@@ -579,6 +579,18 @@ final class AgentClient: ObservableObject {
         enteredWindowID = nil
     }
 
+    /// Dismiss the terminal keyboard, whichever window holds it
+    /// (1.3.3). Driven directly by navigation state: TerminalTabView
+    /// calls this when enteredWindowID becomes nil (back to the
+    /// grid) and ContentView when the selected tab leaves the
+    /// terminal tab. Only one terminal view can be first responder,
+    /// so asking every window is exact, not approximate.
+    func dismissTerminalKeyboard() {
+        for window in windows {
+            window.dismissKeyboard()
+        }
+    }
+
     /// The window currently entered from the grid, if it still exists.
     var enteredWindow: SessionWindow? {
         windows.first { $0.id == enteredWindowID }

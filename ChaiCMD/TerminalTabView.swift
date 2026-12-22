@@ -43,6 +43,16 @@ struct TerminalTabView: View {
             }
         }
         .background(Color.black)
+        // 1.3.3: leaving the entered window for the grid dismisses
+        // the keyboard HERE, driven by the navigation change itself.
+        // (The wrapper's isActive below also flips false and its
+        // updateUIView resigns as a backstop, but the dismissal must
+        // not depend on an update pass happening.)
+        .onChange(of: client.enteredWindowID) { _, newValue in
+            if newValue == nil {
+                client.dismissTerminalKeyboard()
+            }
+        }
         .alert("逐行送出多行指令？", isPresented: $showMultiLineConfirm) {
             Button("取消", role: .cancel) {
                 pendingMultiLine = []
@@ -86,7 +96,23 @@ struct TerminalTabView: View {
                     TerminalViewWrapper(
                         window: window,
                         client: client,
-                        isActive: window.id == client.activeWindowID
+                        // 1.3.3: isActive means "this window owns
+                        // the keyboard": it is the ENTERED window
+                        // (enteredWindowID, not activeWindowID) and
+                        // the terminal tab is the selected one. Up
+                        // to 1.3.2 this used activeWindowID, which
+                        // exitToGrid() never clears — so isActive
+                        // stayed true under the grid, the wrapper's
+                        // resign branch in updateUIView was
+                        // unreachable, and the keyboard (a
+                        // window-level surface) stayed up over the
+                        // grid with nothing able to dismiss it. The
+                        // opacity/hit-testing below still key off
+                        // activeWindowID: which window is VISIBLE
+                        // in the stack is a separate question from
+                        // which one may hold the keyboard.
+                        isActive: selectedTab == .terminal
+                            && window.id == client.enteredWindowID
                     ) { win, lines in
                         pendingMultiLine = lines
                         pendingMultiLineWindow = win

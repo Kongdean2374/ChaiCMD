@@ -201,6 +201,18 @@ final class SessionWindow: ObservableObject, Identifiable {
         }
     }
 
+    /// Resign the keyboard if this window's terminal view currently
+    /// holds it (1.3.3). Called from navigation state changes —
+    /// leaving the window for the grid, switching to another tab —
+    /// which must dismiss the keyboard deterministically instead of
+    /// waiting for some later updateUIView pass. A no-op when the
+    /// view is not first responder (only one view can be).
+    func dismissKeyboard() {
+        if terminalView?.isFirstResponder == true {
+            terminalView?.resignFirstResponder()
+        }
+    }
+
     func feed(_ bytes: ArraySlice<UInt8>) {
         guard !bytes.isEmpty else { return }
         // Any output at all means the PC responded to the last input.
