@@ -174,6 +174,7 @@ final class AgentClient: ObservableObject {
         pendingManualPassword = nil
         usedStoredPassword = false
         pendingCreateKind = nil
+        pendingCreateSize = nil
         // A new connection starts from a clean slate for resizes (the
         // agent's ConPTY sizes are per-connection state) and for
         // history (a different agent may hold different transcripts).
@@ -328,7 +329,15 @@ final class AgentClient: ObservableObject {
                 // The creator of a session is attached automatically.
                 attachedIDs.insert(window.id)
                 activeWindowID = window.id
+                // The agent spawned this ConPTY at the requested
+                // size: record it as the agent-side size so
+                // sendResize does not immediately re-report (and
+                // reframe) the same geometry (1.3.5).
+                if let size = pendingCreateSize {
+                    lastSentSizes[window.id] = size
+                }
             }
+            pendingCreateSize = nil
 
         case "output":
             guard let sessionID = dict["sessionId"] as? String,
@@ -382,6 +391,7 @@ final class AgentClient: ObservableObject {
 
         case "error":
             pendingCreateKind = nil
+            pendingCreateSize = nil
             if historyRequestOutstanding {
                 // An agent that answers unknown types with an error
                 // (instead of ignoring them) predates the history
@@ -536,11 +546,20 @@ final class AgentClient: ObservableObject {
     /// new-window entry points and blocks duplicate create taps.
     @Published private(set) var pendingCreateKind: ShellKind?
 
+    /// The size the in-flight `create` request asked the agent to
+    /// spawn at. When the `created` reply lands, this becomes the
+    /// session's recorded agent-side size (see sendResize): the
+    /// ConPTY already HAS this size, so the first layout-driven
+    /// resize report only needs forwarding if the view's cols
+    /// genuinely differ from it (1.3.5).
+    private var pendingCreateSize: (cols: Int, rows: Int)?
+
     func createSession(kind: ShellKind) {
         guard isAuthenticated, pendingCreateKind == nil else { return }
         pendingCreateKind = kind
         let cols = activeWindow?.lastCols ?? 80
         let rows = activeWindow?.lastRows ?? 24
+        pendingCreateSize = (cols: cols, rows: rows)
         sendJSON(["type": "create", "shell": kind.rawValue, "cols": cols, "rows": rows])
     }
 
@@ -650,12 +669,16 @@ final class AgentClient: ObservableObject {
         }
     }
 
-    /// The last size actually forwarded to the agent, per session,
-    /// and the pending coalescing work items (see sendResize).
+    /// The size the agent currently has for each session: seeded
+    /// with the spawn size at `created`, then updated by every size
+    /// actually forwarded (see sendResize — since 1.3.5 only the
+    /// first report per connection and cols changes are forwarded).
+    /// Plus the pending coalescing work items.
     private var lastSentSizes: [String: (cols: Int, rows: Int)] = [:]
     private var resizeWorkItems: [String: DispatchWorkItem] = [:]
 
-    /// Forward a terminal size to the agent — COALESCED (1.3.0).
+    /// Forward a terminal size to the agent — COALESCED (1.3.0),
+    /// COLS-ONLY (1.3.5).
     ///
     /// SwiftTerm reports a new size for every layout pass, and a
     /// keyboard show/hide animation sweeps the height through dozens
@@ -667,13 +690,33 @@ final class AgentClient: ObservableObject {
     /// overwritten by repaints, which is how whole screens of earlier
     /// output (the banner, an `ipconfig`) vanished in 1.2.0.
     ///
-    /// So: remember the latest size, and only send it once it has
-    /// been stable for 300 ms and actually differs from what the
-    /// agent was last told. One keyboard toggle now costs exactly one
-    /// ConPTY resize, at the final size. The local view still resizes
-    /// itself immediately on every layout pass (that is its own
-    /// layoutSubviews behaviour and is lossless at these volumes), so
-    /// nothing on screen waits for the debounce.
+    /// 1.3.0's coalescing fixed the storm but still forwarded one
+    /// resize per SETTLED size change — and one is enough: EVERY
+    /// ResizePseudoConsole makes conhost reframe and re-emit its
+    /// whole viewport, and the reframe lands in the phone's
+    /// scrollback as a fresh copy of everything on screen so far
+    /// (the previous screen, blank rows and all, is pushed up and
+    /// the re-emitted viewport is printed below it). In 1.3.4 the
+    /// user scrolled up after a few commands and found the session
+    /// repeated once per resize — banner, banner+netstat,
+    /// banner+netstat+ipconfig — each copy separated by a screenful
+    /// of black. The resizes were all ROWS changes: entering a
+    /// window (top bar + status strip shrink the terminal area),
+    /// and the keyboard opening/closing around every command.
+    ///
+    /// So rows are no longer forwarded at all. The agent's ConPTY
+    /// is told a size once — the spawn size recorded at `created`,
+    /// or the first report on a fresh connection — and after that
+    /// only a COLS change is forwarded (with the then-current
+    /// rows), because cols are what decide how future output
+    /// wraps. Rows are a purely local viewport concern: SwiftTerm
+    /// resizes its own buffer on every layout pass, losslessly,
+    /// and cmd / PowerShell line shells do not page output on the
+    /// PTY's row count. A full-screen TUI would see the row count
+    /// from attach time instead of the live one — an accepted
+    /// trade-off for line shells, which are all this app drives.
+    /// The local view still resizes itself immediately on every
+    /// layout pass, so nothing on screen waits for the debounce.
     func sendResize(sessionID: String, cols: Int, rows: Int) {
         if let window = windows.first(where: { $0.id == sessionID }) {
             window.lastCols = cols
@@ -683,8 +726,12 @@ final class AgentClient: ObservableObject {
         resizeWorkItems[sessionID]?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
+            // 1.3.5: once the agent has a size for this session,
+            // only a cols change justifies another ConPTY resize
+            // (and its reframe). A rows-only report — keyboard,
+            // status strip, top bar — is dropped here.
             if let sent = self.lastSentSizes[sessionID],
-               sent.cols == cols, sent.rows == rows {
+               sent.cols == cols {
                 return
             }
             guard self.isAuthenticated,

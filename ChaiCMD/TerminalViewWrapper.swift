@@ -111,6 +111,34 @@ import SwiftTerm
 /// window's plain-text snapshot, with 100% native iOS selection,
 /// handles and edit menu. The in-terminal selection stays at the
 /// library default, untouched apart from the tap-to-clear above.
+///
+/// Scrollback integrity (1.3.5): the user scrolled up after a few
+/// commands and found the whole session repeated in the scrollback
+/// — banner, banner+netstat, banner+netstat+ipconfig — each copy a
+/// prefix of the stream, separated by a screenful of black. Two
+/// mechanisms, one on each side of the wire:
+///   - AGENT side: every settled size report used to reach the
+///     agent, and every ResizePseudoConsole makes conhost reframe
+///     and re-emit its whole viewport; the reframe pushes the
+///     previous screen (content + its blank rows — the black gaps)
+///     into this terminal's scrollback and prints the viewport
+///     again below it. The reports were nearly all ROWS changes
+///     (entering a window adds the top bar / status strip; the
+///     keyboard opens and closes around every command), so
+///     AgentClient.sendResize now forwards only the first report
+///     per connection and genuine COLS changes — rows are handled
+///     locally by SwiftTerm and never reach the ConPTY again.
+///   - APP side: makeUIView used to attach (and thus rebuild-feed
+///     the whole local buffer) while the new terminal still had
+///     the default 80x24 geometry; the first layout then narrowed
+///     it to ~50 cols, running the full history through
+///     SwiftTerm's narrowing reflow — the path upstream issue #494
+///     documents as producing duplicate/orphan lines. The attach
+///     is now deferred to the first sizeChanged (see makeUIView),
+///     so a rebuild is parsed once, at its final width. The
+///     SessionWindow scroll gate additionally holds output while
+///     a resize sweep is in flight, so a flush can no longer land
+///     in the middle of one.
 struct TerminalViewWrapper: UIViewRepresentable {
     let window: SessionWindow
     let client: AgentClient
@@ -172,7 +200,23 @@ struct TerminalViewWrapper: UIViewRepresentable {
         tap.cancelsTouchesInView = false
         view.addGestureRecognizer(tap)
 
-        window.attachView(view)
+        // 1.3.5: the view is deliberately NOT attached here.
+        // attachView rebuilds a fresh view by feeding it the whole
+        // local buffer — but at this moment the terminal still has
+        // the DEFAULT 80x24 geometry (frame is .zero), so the
+        // history would be parsed at 80 cols and then re-wrapped to
+        // the real ~50 cols by the first layout's resize.
+        // SwiftTerm's narrowing reflow is exactly the code path
+        // upstream issue #494 documents as producing duplicate /
+        // orphan lines that never heal — every view recreation
+        // (App Lock rebuild, tab teardown) would bake a fresh set
+        // into the scrollback. Instead the coordinator attaches on
+        // the FIRST sizeChanged for this view instance, when the
+        // terminal already has its real geometry, so the history
+        // is parsed exactly once, at the width it will be shown at.
+        // Bytes arriving before that simply accumulate in the
+        // window's local buffer / scroll gate, as they do whenever
+        // no view is attached.
         return view
     }
 
@@ -181,6 +225,17 @@ struct TerminalViewWrapper: UIViewRepresentable {
         context.coordinator.onMultiLinePaste = onMultiLinePaste
         context.coordinator.isActive = isActive
         context.coordinator.refreshPasteButton()
+        // 1.3.5 fallback for the deferred attach (see makeUIView):
+        // sizeChanged is the primary trigger, but if this view was
+        // laid out at exactly the default geometry no sizeChanged
+        // ever fires — attach here once real bounds exist instead,
+        // so the window can never sit unattached with content
+        // waiting in its local buffer.
+        if context.coordinator.attachedView !== uiView,
+           uiView.bounds.width > 0, uiView.bounds.height > 0 {
+            context.coordinator.attachedView = uiView
+            window.attachView(uiView)
+        }
         if isActive {
             // Entering a window summons the keyboard — once, on the
             // inactive -> active edge, after layout settles (the
@@ -212,6 +267,12 @@ struct TerminalViewWrapper: UIViewRepresentable {
         if uiView.isFirstResponder {
             uiView.resignFirstResponder()
         }
+        // 1.3.5: forget the deferred-attach marker for this view,
+        // so a recreated view (the coordinator can outlive it)
+        // attaches afresh.
+        if coordinator.attachedView === uiView {
+            coordinator.attachedView = nil
+        }
         coordinator.window.detachView(uiView)
     }
 
@@ -224,6 +285,12 @@ struct TerminalViewWrapper: UIViewRepresentable {
         let client: AgentClient
         var onMultiLinePaste: (SessionWindow, [String]) -> Void
         weak var terminalView: TerminalView?
+        /// The view instance this coordinator has already handed to
+        /// SessionWindow.attachView (1.3.5 deferred attach — see
+        /// makeUIView). Tracked per instance so a recreated view
+        /// attaches (and rebuilds) exactly once, and a live view is
+        /// never re-fed its own history.
+        weak var attachedView: TerminalView?
         private weak var pasteButton: UIButton?
         private weak var toastLabel: UILabel?
         private var toastWorkItem: DispatchWorkItem?
@@ -416,9 +483,23 @@ struct TerminalViewWrapper: UIViewRepresentable {
         }
 
         func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
-            // AgentClient coalesces: during a keyboard animation this
-            // fires for every intermediate layout pass, and only the
-            // settled size is forwarded to the agent.
+            // 1.3.5 deferred attach (see makeUIView): the first
+            // sizeChanged means this view's terminal has reached
+            // real geometry — hand it to the window now, so the
+            // history rebuild is parsed at the final width instead
+            // of the 80-col default (upstream reflow issue #494).
+            if attachedView !== source {
+                attachedView = source
+                window.attachView(source)
+            }
+            // 1.3.5: the scroll gate also holds output while a
+            // resize sweep is in flight (see SessionWindow).
+            window.noteTerminalResized()
+            // AgentClient coalesces, and since 1.3.5 forwards only
+            // the first report per connection and cols changes:
+            // during a keyboard animation this fires for every
+            // intermediate layout pass, none of which reaches the
+            // agent (see AgentClient.sendResize).
             client.sendResize(sessionID: window.session.id, cols: newCols, rows: newRows)
         }
 

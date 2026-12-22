@@ -17,8 +17,8 @@ targets:
       path: ChaiCMD/Info.plist
       properties:
         CFBundleDisplayName: CMD
-        CFBundleShortVersionString: "1.3.4"
-        CFBundleVersion: "10"
+        CFBundleShortVersionString: "1.3.5"
+        CFBundleVersion: "11"
         UILaunchScreen: {}
         UIUserInterfaceStyle: Dark
         UISupportedInterfaceOrientations:
@@ -43,8 +43,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: cc.chaihome.cmd
-        MARKETING_VERSION: "1.3.4"
-        CURRENT_PROJECT_VERSION: "10"
+        MARKETING_VERSION: "1.3.5"
+        CURRENT_PROJECT_VERSION: "11"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

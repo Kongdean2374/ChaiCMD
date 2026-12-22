@@ -127,6 +127,30 @@ final class SessionWindow: ObservableObject, Identifiable {
     private var pendingFlushScheduled = false
     private static let pendingViewByteCap = 1_000_000
 
+    /// The scroll gate also holds while a local resize sweep is in
+    /// flight (1.3.5). A keyboard show/hide animation — or the
+    /// entered window's top bar / status strip appearing — resizes
+    /// the terminal view through dozens of layout passes over
+    /// ~0.3 s; a gate flush landing mid-sweep feeds a large burst
+    /// into a terminal whose row count is still moving, the exact
+    /// interleave (feed × resize) behind the scrollback corruption
+    /// fixed in this release. TerminalViewWrapper's sizeChanged
+    /// delegate calls noteTerminalResized() on every pass, which
+    /// pushes this deadline out; the flush lands once the geometry
+    /// has been quiet for the settle window. Input echo is the only
+    /// visible cost: bytes arriving during a sweep can wait until
+    /// it ends (well under a second), and the 1 MB cap still forces
+    /// a flush regardless.
+    private var resizeSettleUntil: Date = .distantPast
+    private static let resizeSettleDuration: TimeInterval = 0.15
+
+    /// Called from the terminal view's sizeChanged delegate on
+    /// every layout-driven resize (see resizeSettleUntil).
+    func noteTerminalResized() {
+        resizeSettleUntil = Date().addingTimeInterval(Self.resizeSettleDuration)
+        flushPendingToView()
+    }
+
     // MARK: Content-row estimate (for blank-area taps, 1.3.2)
     //
     // A small terminal-stream model over the received bytes: it tracks
@@ -312,7 +336,8 @@ final class SessionWindow: ObservableObject, Identifiable {
     private func flushPendingToView() {
         guard let view = terminalView, !pendingViewBytes.isEmpty else { return }
         if pendingViewBytes.count <= Self.pendingViewByteCap,
-           view.isTracking || view.isDecelerating {
+           view.isTracking || view.isDecelerating
+            || Date() < resizeSettleUntil {
             schedulePendingFlushRetry()
             return
         }
