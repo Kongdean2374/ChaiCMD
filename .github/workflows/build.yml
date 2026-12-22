@@ -1,0 +1,78 @@
+name: ChaiCMD CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Decode icon PNGs
+        run: |
+          base64 -D -i ChaiCMD/AppIcon60x60@2x.png.b64 -o ChaiCMD/AppIcon60x60@2x.png
+          base64 -D -i ChaiCMD/AppIcon60x60@3x.png.b64 -o ChaiCMD/AppIcon60x60@3x.png
+          base64 -D -i ChaiCMD/Assets.xcassets/AppIcon.appiconset/AppIcon.png.b64 -o ChaiCMD/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+
+      - name: Select latest stable Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned (Release, iphoneos)
+        run: |
+          xcodebuild -project ChaiCMD.xcodeproj \
+            -scheme ChaiCMD \
+            -configuration Release \
+            -sdk iphoneos \
+            -skipMacroValidation \
+            -skipPackagePluginValidation \
+            -derivedDataPath "$RUNNER_TEMP/DD" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP="$RUNNER_TEMP/DD/Build/Products/Release-iphoneos/ChaiCMD.app"
+          test -d "$APP"
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")"
+          echo "App version: $VERSION"
+          test -f "$APP/AppIcon60x60@2x.png"
+          test -f "$APP/AppIcon60x60@3x.png"
+          echo "Loose GBox icon PNGs present"
+          IPA_NAME="CMD-unsigned-1.0.0.ipa"
+          rm -rf Payload "$IPA_NAME"
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry "$IPA_NAME" Payload
+          ls -lh "$IPA_NAME"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CMD-unsigned-ipa
+          path: CMD-unsigned-1.0.0.ipa
+
+      - name: Publish release with IPA
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: cmd-latest
+          name: CMD 1.0.0（未簽署 IPA）
+          body: |
+            ChaiCMD 1.0.0 未簽署 IPA，由 GitHub Actions 自動建置。
+            下載 CMD-unsigned-1.0.0.ipa 後以個人憑證簽署安裝（個人自用）。
+          files: CMD-unsigned-1.0.0.ipa
+          target_commitish: main
