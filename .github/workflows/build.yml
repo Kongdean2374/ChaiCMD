@@ -29,6 +29,29 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
+      # Build cache (added in 1.3.1): reuse the previous run's
+      # DerivedData (moved into the workspace at .dd for exactly this
+      # — it holds the SwiftPM checkouts under SourcePackages and the
+      # incremental build products) plus SwiftPM's shared cache, so
+      # small-fix releases skip the package fetch/build and only
+      # recompile what changed. The key is bound to project.yml (the
+      # repo has no checked-in Package.resolved — the Xcode project
+      # is generated in CI — so the project spec is the dependency
+      # fingerprint); restore-keys fall back to the newest cache with
+      # the same prefix when the exact key misses, so even a changed
+      # project.yml still gets a partial (SPM + unchanged-module)
+      # hit. First run with a new key pays the full build and saves
+      # the cache for the next one.
+      - name: Cache DerivedData and SwiftPM
+        uses: actions/cache@v4
+        with:
+          path: |
+            .dd
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-chaicmd-dd-v1-${{ hashFiles('project.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-chaicmd-dd-v1-
+
       - name: Generate Xcode project
         run: xcodegen generate
 
@@ -40,13 +63,13 @@ jobs:
             -sdk iphoneos \
             -skipMacroValidation \
             -skipPackagePluginValidation \
-            -derivedDataPath "$RUNNER_TEMP/DD" \
+            -derivedDataPath "$GITHUB_WORKSPACE/.dd" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
             build
 
       - name: Package unsigned IPA
         run: |
-          APP="$RUNNER_TEMP/DD/Build/Products/Release-iphoneos/ChaiCMD.app"
+          APP="$GITHUB_WORKSPACE/.dd/Build/Products/Release-iphoneos/ChaiCMD.app"
           test -d "$APP"
           VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")"
           echo "App version: $VERSION"
@@ -56,7 +79,7 @@ jobs:
           test -f "$APP/AppIcon60x60@2x.png"
           test -f "$APP/AppIcon60x60@3x.png"
           echo "Loose GBox icon PNGs present"
-          IPA_NAME="CMD-unsigned-1.3.0.ipa"
+          IPA_NAME="CMD-unsigned-${VERSION}.ipa"
           rm -rf Payload "$IPA_NAME"
           mkdir Payload
           cp -R "$APP" Payload/
@@ -67,16 +90,21 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: CMD-unsigned-ipa
-          path: CMD-unsigned-1.3.0.ipa
+          path: CMD-unsigned-*.ipa
 
       - name: Publish release with IPA
         uses: softprops/action-gh-release@v2
         with:
           tag_name: cmd-latest
-          name: CMD 1.3.0（未簽署 IPA）
+          name: CMD 1.3.1（未簽署 IPA）
           body: |
-            ChaiCMD 1.3.0 未簽署 IPA，由 GitHub Actions 自動建置。
-            下載 CMD-unsigned-1.3.0.ipa 後以個人憑證簽署安裝（個人自用）。
+            ChaiCMD 1.3.1 未簽署 IPA，由 GitHub Actions 自動建置。
+            下載 CMD-unsigned-1.3.1.ipa 後以個人憑證簽署安裝（個人自用）。
+
+            1.3.1：修復 1.3.0 進入視窗後點畫面叫不出鍵盤、完全無法
+            打字的問題（改為點終端機即由 App 主動取得焦點、進入
+            視窗時自動叫出鍵盤）；選取/複製改回 SwiftTerm 內建
+            原生流程（長按跳選單、選取後可用原生拉柄再調整範圍）。
 
             1.3.0：終端機改為即時輸入 — 打字直接出現在提示字元後面，
             跟真的 CMD 一樣（中文輸入法、Tab 補完、互動提示都回來
@@ -110,5 +138,5 @@ jobs:
             進度。連線密碼由電腦端驗證；首次驗證成功後存入 iOS
             Keychain，由 App 內建鎖保護，之後自動帶入。
             對接協定見 repo 內的 PROTOCOL.md（PC agent 為第二階段）。
-          files: CMD-unsigned-1.3.0.ipa
+          files: CMD-unsigned-*.ipa
           target_commitish: main
