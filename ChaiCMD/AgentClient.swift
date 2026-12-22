@@ -258,6 +258,7 @@ final class AgentClient: ObservableObject {
             return existing
         }
         let window = SessionWindow(session: info)
+        wireInputSender(window)
         windows.append(window)
         activeWindowID = window.id
         if attach { attachWindow(window) }
@@ -303,6 +304,19 @@ final class AgentClient: ObservableObject {
         guard isAuthenticated else { return }
         let text = String(decoding: bytes, as: UTF8.self)
         sendJSON(["type": "input", "sessionId": sessionID, "data": text])
+    }
+
+    func sendInput(sessionID: String, text: String) {
+        guard isAuthenticated else { return }
+        sendJSON(["type": "input", "sessionId": sessionID, "data": text])
+    }
+
+    /// Route a window's line-mode input (SessionWindow) to its session.
+    private func wireInputSender(_ window: SessionWindow) {
+        let sessionID = window.id
+        window.inputSender = { [weak self] text in
+            self?.sendInput(sessionID: sessionID, text: text)
+        }
     }
 
     func sendResize(sessionID: String, cols: Int, rows: Int) {

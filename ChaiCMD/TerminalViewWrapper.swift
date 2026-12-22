@@ -3,11 +3,14 @@ import SwiftTerm
 
 /// SwiftUI wrapper around SwiftTerm's TerminalView.
 ///
-/// Input path: TerminalViewDelegate.send delivers the user's keystrokes,
-/// which are forwarded to the agent as `input` messages.
-/// Output path: AgentClient feeds agent `output` straight into the
-/// TerminalView, so ANSI colours, cursor movement and the scrollback
-/// replay all render exactly like a local CMD window.
+/// Since 1.1.0 this view is DISPLAY ONLY: it never takes keyboard focus
+/// (typing happens in the line-mode command editor below it, see
+/// CommandInputView), and tapping it dismisses the keyboard instead.
+/// The delegate is still wired for size changes: SwiftTerm derives
+/// cols/rows from the view's real size and the font's character metrics,
+/// so a line exactly fills the screen width and long lines wrap instead
+/// of scrolling horizontally; those sizes are forwarded to the agent so
+/// the PC-side ConPTY uses the same column width.
 struct TerminalViewWrapper: UIViewRepresentable {
     let window: SessionWindow
     let client: AgentClient
@@ -20,18 +23,27 @@ struct TerminalViewWrapper: UIViewRepresentable {
         view.terminalDelegate = context.coordinator
         view.nativeBackgroundColor = .black
         view.nativeForegroundColor = UIColor(white: 0.93, alpha: 1)
+        // Tap on the output area = dismiss the keyboard (e.g. to read
+        // long output full-screen). cancelsTouchesInView is false and a
+        // tap recogniser only fires on discrete taps, so the terminal's
+        // own scroll gestures are unaffected.
+        let tap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.terminalTapped(_:))
+        )
+        tap.cancelsTouchesInView = false
+        view.addGestureRecognizer(tap)
         window.attachView(view)
         return view
     }
 
     func updateUIView(_ uiView: TerminalView, context: Context) {
         context.coordinator.window = window
-        if isActive {
-            DispatchQueue.main.async {
-                if !uiView.isFirstResponder {
-                    uiView.becomeFirstResponder()
-                }
-            }
+        // Display-only: if focus ever lands on the terminal (SwiftTerm
+        // may grab it on tap), hand it back immediately. Input must go
+        // through the line-mode editor, never straight to the agent.
+        if uiView.isFirstResponder {
+            uiView.resignFirstResponder()
         }
     }
 
@@ -52,10 +64,18 @@ struct TerminalViewWrapper: UIViewRepresentable {
             self.client = client
         }
 
+        @objc func terminalTapped(_ sender: UITapGestureRecognizer) {
+            sender.view?.resignFirstResponder()
+            sender.view?.window?.endEditing(true)
+        }
+
         // MARK: TerminalViewDelegate
 
         func send(source: TerminalView, data: ArraySlice<UInt8>) {
-            client.sendInput(sessionID: window.session.id, bytes: data)
+            // Display-only (1.1.0): keystrokes must never bypass the
+            // line-mode editor. If the terminal somehow received focus
+            // and produced input, drop it and give focus back.
+            source.resignFirstResponder()
         }
 
         func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {

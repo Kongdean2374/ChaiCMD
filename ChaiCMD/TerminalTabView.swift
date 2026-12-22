@@ -2,9 +2,20 @@ import SwiftUI
 
 /// Terminal tab: a black CMD window with a chip bar for switching
 /// between open windows and a menu to create new ones.
+///
+/// Since 1.1.0 the terminal itself is display-only; underneath it sits
+/// the line-mode command editor (WindowInputArea) where commands are
+/// composed locally and sent on Return.
 struct TerminalTabView: View {
     @ObservedObject var client: AgentClient
     @Binding var selectedTab: AppTab
+
+    /// Multi-line draft awaiting the user's confirmation, and the window
+    /// it belongs to (the active window could change while the alert is
+    /// up, so it is captured alongside).
+    @State private var pendingMultiLine: [String] = []
+    @State private var pendingMultiLineWindow: SessionWindow?
+    @State private var showMultiLineConfirm = false
 
     var body: some View {
         Group {
@@ -15,6 +26,19 @@ struct TerminalTabView: View {
             }
         }
         .background(Color.black)
+        .alert("逐行送出多行指令？", isPresented: $showMultiLineConfirm) {
+            Button("取消", role: .cancel) {
+                pendingMultiLine = []
+                pendingMultiLineWindow = nil
+            }
+            Button("逐行送出") {
+                pendingMultiLineWindow?.confirmQueue(pendingMultiLine)
+                pendingMultiLine = []
+                pendingMultiLineWindow = nil
+            }
+        } message: {
+            Text("即將逐行送出 \(pendingMultiLine.count) 行指令：送出一行後，會等電腦跑完、出現提示字元才送下一行。這個確認只在手機端出現，電腦端不會有任何提示。")
+        }
     }
 
     // MARK: - Connected
@@ -35,6 +59,13 @@ struct TerminalTabView: View {
                         )
                         .opacity(window.id == client.activeWindowID ? 1 : 0)
                         .allowsHitTesting(window.id == client.activeWindowID)
+                    }
+                }
+                if let active = client.activeWindow {
+                    WindowInputArea(window: active) { lines in
+                        pendingMultiLine = lines
+                        pendingMultiLineWindow = active
+                        showMultiLineConfirm = true
                     }
                 }
             }
@@ -155,5 +186,36 @@ struct TerminalTabView: View {
             Spacer()
         }
         .frame(maxWidth: .infinity)
+    }
+}
+
+/// The area under the terminal for one window: the multi-line queue
+/// status bar (only while a queue is running) and the line-mode command
+/// editor. Observes the window so queue progress updates live.
+private struct WindowInputArea: View {
+    @ObservedObject var window: SessionWindow
+    var onNeedsConfirmation: ([String]) -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if window.isQueueActive {
+                HStack(spacing: 8) {
+                    Text(window.queueProgressText ?? "逐行送出中…")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.yellow)
+                    Spacer()
+                    Button("停止排隊") {
+                        window.cancelQueue()
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color(white: 0.12))
+            }
+            Divider().background(Color.white.opacity(0.2))
+            CommandInputView(window: window, onNeedsConfirmation: onNeedsConfirmation)
+        }
     }
 }
