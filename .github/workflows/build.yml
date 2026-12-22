@@ -56,7 +56,7 @@ jobs:
           test -f "$APP/AppIcon60x60@2x.png"
           test -f "$APP/AppIcon60x60@3x.png"
           echo "Loose GBox icon PNGs present"
-          IPA_NAME="CMD-unsigned-1.2.0.ipa"
+          IPA_NAME="CMD-unsigned-1.3.0.ipa"
           rm -rf Payload "$IPA_NAME"
           mkdir Payload
           cp -R "$APP" Payload/
@@ -67,16 +67,30 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: CMD-unsigned-ipa
-          path: CMD-unsigned-1.2.0.ipa
+          path: CMD-unsigned-1.3.0.ipa
 
       - name: Publish release with IPA
         uses: softprops/action-gh-release@v2
         with:
           tag_name: cmd-latest
-          name: CMD 1.2.0（未簽署 IPA）
+          name: CMD 1.3.0（未簽署 IPA）
           body: |
-            ChaiCMD 1.2.0 未簽署 IPA，由 GitHub Actions 自動建置。
-            下載 CMD-unsigned-1.2.0.ipa 後以個人憑證簽署安裝（個人自用）。
+            ChaiCMD 1.3.0 未簽署 IPA，由 GitHub Actions 自動建置。
+            下載 CMD-unsigned-1.3.0.ipa 後以個人憑證簽署安裝（個人自用）。
+
+            1.3.0：終端機改為即時輸入 — 打字直接出現在提示字元後面，
+            跟真的 CMD 一樣（中文輸入法、Tab 補完、互動提示都回來
+            了），功能列改掛鍵盤上方（Esc、Tab、Ctrl+C、Ctrl+Z、
+            貼上、↑、↓ 用 shell 原生歷史、收起鍵盤）；貼上單行只打
+            字不自動執行，多行仍先在手機端確認再逐行送出。選取改為
+            iOS 式：長按拖曳選任意字元範圍、放開跳編輯選單、點空白
+            取消反白。終端機分頁改為視窗格子牆（卡片含即時預覽、
+            點按進入、右上角 ＋ 開新視窗）；歷史分頁改讀電腦端
+            agent 保存的已結束視窗文字紀錄（點開唯讀呈現、可複製
+            全文；舊版 agent 顯示說明）。捲動歷史加到 10000 行並
+            修復鍵盤開合時 resize 連送造成舊輸出被洗掉的問題；
+            功能列按鈕改固定寬度，剪貼簿提示改浮動顯示、不再讓
+            功能列跳動。
 
             1.2.0：新增 App 內建鎖（Face ID／裝置密碼解鎖）與記住密碼
             自動重連 — 首次驗證成功後密碼存入 iOS Keychain，之後開啟
@@ -96,5 +110,5 @@ jobs:
             進度。連線密碼由電腦端驗證；首次驗證成功後存入 iOS
             Keychain，由 App 內建鎖保護，之後自動帶入。
             對接協定見 repo 內的 PROTOCOL.md（PC agent 為第二階段）。
-          files: CMD-unsigned-1.2.0.ipa
+          files: CMD-unsigned-1.3.0.ipa
           target_commitish: main
