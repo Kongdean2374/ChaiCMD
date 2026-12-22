@@ -15,12 +15,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Decode icon PNGs
-        run: |
-          base64 -D -i ChaiCMD/AppIcon60x60@2x.png.b64 -o ChaiCMD/AppIcon60x60@2x.png
-          base64 -D -i ChaiCMD/AppIcon60x60@3x.png.b64 -o ChaiCMD/AppIcon60x60@3x.png
-          base64 -D -i ChaiCMD/Assets.xcassets/AppIcon.appiconset/AppIcon.png.b64 -o ChaiCMD/Assets.xcassets/AppIcon.appiconset/AppIcon.png
-
       - name: Select latest stable Xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
@@ -50,10 +44,13 @@ jobs:
           test -d "$APP"
           VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")"
           echo "App version: $VERSION"
+          # GBox cannot read icons inside Assets.car, so the loose icon
+          # PNGs must be present at the app bundle root (they are part of
+          # the ChaiCMD source folder and copied in as resources).
           test -f "$APP/AppIcon60x60@2x.png"
           test -f "$APP/AppIcon60x60@3x.png"
           echo "Loose GBox icon PNGs present"
-          IPA_NAME="CMD-unsigned-1.0.0.ipa"
+          IPA_NAME="CMD-unsigned-1.1.0.ipa"
           rm -rf Payload "$IPA_NAME"
           mkdir Payload
           cp -R "$APP" Payload/
@@ -64,15 +61,27 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: CMD-unsigned-ipa
-          path: CMD-unsigned-1.0.0.ipa
+          path: CMD-unsigned-1.1.0.ipa
 
       - name: Publish release with IPA
         uses: softprops/action-gh-release@v2
         with:
           tag_name: cmd-latest
-          name: CMD 1.0.0（未簽署 IPA）
+          name: CMD 1.1.0（未簽署 IPA）
           body: |
-            ChaiCMD 1.0.0 未簽署 IPA，由 GitHub Actions 自動建置。
-            下載 CMD-unsigned-1.0.0.ipa 後以個人憑證簽署安裝（個人自用）。
-          files: CMD-unsigned-1.0.0.ipa
+            ChaiCMD 1.1.0 未簽署 IPA，由 GitHub Actions 自動建置。
+            下載 CMD-unsigned-1.1.0.ipa 後以個人憑證簽署安裝（個人自用）。
+
+            1.1.0：終端機改為行模式輸入 — 打字先在本機編輯，按 Enter
+            才送出；多行指令會先在手機端確認，再逐行送出（等電腦跑
+            完一行才送下一行）。鍵盤上方有 DeskIn 式功能列（Esc、
+            Tab、Ctrl+C、Ctrl+Z、指令歷史、換行、收起鍵盤）。
+
+            手機端遠端 CMD App：連上家中電腦的 agent 後，手機上就是
+            電腦的 CMD / PowerShell 視窗（四種：CMD、PowerShell 與
+            兩者的管理員版），可多視窗切換；工作階段活在電腦端，
+            App 被滑掉或斷線後重連，agent 會補送輸出緩衝接回最新
+            進度。連線密碼由電腦端驗證，App 不儲存密碼。
+            對接協定見 repo 內的 PROTOCOL.md（PC agent 為第二階段）。
+          files: CMD-unsigned-1.1.0.ipa
           target_commitish: main
