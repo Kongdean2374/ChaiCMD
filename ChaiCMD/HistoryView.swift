@@ -258,7 +258,7 @@ private struct ReadOnlyTerminalView: UIViewRepresentable {
         view.allowMouseReporting = false
         view.inputView = UIView()
         view.inputAccessoryView = UIView()
-        view.feed(byteArray: [UInt8](data))
+        view.feed(byteArray: [UInt8](data)[...])
         return view
     }
 
