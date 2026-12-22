@@ -1,12 +1,13 @@
 import Foundation
 
-/// The four shell flavours the PC agent can spawn.
-/// Raw values are the wire values defined in PROTOCOL.md.
+/// The two shell flavours the app can spawn. Since 1.2.0 there is no
+/// separate admin variant: the agent always starts shells with its own
+/// token (when the agent runs elevated, the shells are elevated too),
+/// so the only choice is CMD vs PowerShell. Raw values are the wire
+/// values the app sends in `create` (see PROTOCOL.md).
 enum ShellKind: String, CaseIterable, Identifiable {
     case cmd
     case powershell
-    case cmdAdmin = "cmd_admin"
-    case powershellAdmin = "powershell_admin"
 
     var id: String { rawValue }
 
@@ -14,12 +15,23 @@ enum ShellKind: String, CaseIterable, Identifiable {
         switch self {
         case .cmd: return "CMD"
         case .powershell: return "PowerShell"
-        case .cmdAdmin: return "CMD（管理員）"
-        case .powershellAdmin: return "PowerShell（管理員）"
         }
     }
 
-    var isAdmin: Bool { self == .cmdAdmin || self == .powershellAdmin }
+    /// Parse a shell value reported by the agent. Sessions created by
+    /// older app versions may still carry the legacy `cmd_admin` /
+    /// `powershell_admin` values; they are the same shells now, so they
+    /// fold onto the two current kinds instead of failing to parse.
+    init?(wireValue: String) {
+        switch wireValue {
+        case "cmd", "cmd_admin":
+            self = .cmd
+        case "powershell", "powershell_admin":
+            self = .powershell
+        default:
+            return nil
+        }
+    }
 }
 
 enum SessionStatus: String {
@@ -44,7 +56,7 @@ struct SessionInfo: Identifiable, Equatable {
     init?(json: [String: Any]) {
         guard let id = json["id"] as? String,
               let shellRaw = json["shell"] as? String,
-              let shell = ShellKind(rawValue: shellRaw)
+              let shell = ShellKind(wireValue: shellRaw)
         else { return nil }
         self.id = id
         self.shell = shell

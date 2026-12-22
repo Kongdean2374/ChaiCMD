@@ -66,7 +66,7 @@ struct HistoryView: View {
 
     private func rowContent(for session: SessionInfo) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: session.shell.isAdmin ? "lock.shield" : "terminal")
+            Image(systemName: "terminal")
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 2) {
                 Text(session.shell.label)

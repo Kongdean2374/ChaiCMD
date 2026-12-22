@@ -12,9 +12,15 @@ enum ConnectionState: Equatable {
 /// WebSocket client for the PC CMD agent. Implements the protocol in
 /// PROTOCOL.md.
 ///
-/// The password is only ever held in the password alert's text field and
-/// sent once per connection. It is never written to UserDefaults, the
-/// Keychain, or anywhere else; every new connection asks again.
+/// Password handling (1.2.0 design): the first connection asks for the
+/// password in an alert; once the agent accepts it, the password is
+/// saved to the Keychain (see KeychainHelper) and later connections
+/// authenticate with it automatically — no prompt. If the stored
+/// password is rejected (it was probably changed on the PC), it is
+/// deleted and the alert comes back for a manual entry, which
+/// overwrites the Keychain on success. The app itself is gated by the
+/// Face ID / passcode app lock (see AppLock.swift), and the user can
+/// wipe the stored password from the connection tab at any time.
 ///
 /// Threading: all state is confined to the main queue. The receive loop
 /// hops to the main queue before touching any state.
@@ -31,6 +37,19 @@ final class AgentClient: ObservableObject {
     /// Flattened agent info from auth_ok (e.g. name / version / hostname).
     @Published var agentInfo: [(key: String, value: String)] = []
     @Published var lastError: String?
+    /// True while a password is kept in the Keychain.
+    @Published private(set) var hasStoredPassword = false
+
+    /// Password typed into the alert, waiting for the verdict: saved to
+    /// the Keychain on auth_ok, discarded on auth_failed/disconnect.
+    private var pendingManualPassword: String?
+    /// True while the in-flight auth attempt uses the Keychain password
+    /// (as opposed to one typed into the alert).
+    private var usedStoredPassword = false
+    /// Set by an explicit user disconnect (中斷連線 button, alert
+    /// cancel): auto-reconnect stays off until the next manual connect
+    /// or manual password submit. Socket failures do not set this.
+    private var suppressAutoReconnect = false
 
     private var urlSession: URLSession?
     private var socket: URLSessionWebSocketTask?
@@ -38,6 +57,10 @@ final class AgentClient: ObservableObject {
     /// Sessions this connection is attached to. Reset on every disconnect:
     /// a new connection must attach again (and gets the scrollback replay).
     private var attachedIDs: Set<String> = []
+
+    init() {
+        hasStoredPassword = KeychainHelper.hasPassword
+    }
 
     var isAuthenticated: Bool { state == .authenticated }
 
@@ -48,6 +71,7 @@ final class AgentClient: ObservableObject {
     // MARK: - Connection lifecycle
 
     func connect(host: String, port: Int) {
+        suppressAutoReconnect = false
         teardownSocket()
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let url = URL(string: "ws://\(trimmed):\(port)/") else {
@@ -66,8 +90,38 @@ final class AgentClient: ObservableObject {
     }
 
     func disconnect() {
+        suppressAutoReconnect = true
         teardownSocket()
         state = .disconnected
+    }
+
+    /// Auto-reconnect used after unlocking and when the app returns to
+    /// the foreground: if the connection is down (typically killed by
+    /// iOS while backgrounded) and a stored password plus a configured
+    /// host exist, connect again. Authentication then uses the stored
+    /// password, and auth_ok re-attaches the visible window through the
+    /// existing list/attach/replay flow. A deliberate user disconnect
+    /// suppresses this until the next manual action.
+    func autoConnectIfNeeded(host: String, port: Int) {
+        guard !suppressAutoReconnect else { return }
+        switch state {
+        case .disconnected, .failed:
+            break
+        case .connecting, .awaitingAuth, .authenticated:
+            return
+        }
+        guard hasStoredPassword,
+              !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return }
+        connect(host: host, port: port)
+    }
+
+    /// 「清除已儲存的密碼」: forget the Keychain password and drop the
+    /// connection, returning to manual-entry mode.
+    func clearStoredPassword() {
+        KeychainHelper.deletePassword()
+        hasStoredPassword = false
+        disconnect()
     }
 
     private func teardownSocket() {
@@ -81,6 +135,9 @@ final class AgentClient: ObservableObject {
         needsAuth = false
         authError = nil
         agentInfo = []
+        pendingManualPassword = nil
+        usedStoredPassword = false
+        pendingCreateKind = nil
     }
 
     private func receiveLoop() async {
@@ -138,9 +195,26 @@ final class AgentClient: ObservableObject {
         case "auth_required":
             state = .awaitingAuth
             authError = nil
-            needsAuth = true
+            if let stored = KeychainHelper.loadPassword() {
+                // A stored password exists (a previous sign-in was
+                // accepted): authenticate with it silently, no alert.
+                usedStoredPassword = true
+                hasStoredPassword = true
+                needsAuth = false
+                sendJSON(["type": "auth", "password": stored])
+            } else {
+                needsAuth = true
+            }
 
         case "auth_ok":
+            // A manually typed password just proved itself: it becomes
+            // the stored one, replacing any previous entry.
+            if let manual = pendingManualPassword {
+                KeychainHelper.savePassword(manual)
+                hasStoredPassword = true
+                pendingManualPassword = nil
+            }
+            usedStoredPassword = false
             state = .authenticated
             needsAuth = false
             authError = nil
@@ -159,8 +233,21 @@ final class AgentClient: ObservableObject {
             }
 
         case "auth_failed":
-            authError = (dict["message"] as? String) ?? "密碼錯誤，請再試一次"
-            needsAuth = true
+            pendingManualPassword = nil
+            if usedStoredPassword {
+                // The stored password no longer works — it was most
+                // likely changed on the PC. Forget it and fall back to
+                // the manual alert instead of retrying it forever; a
+                // successful manual entry overwrites the Keychain.
+                usedStoredPassword = false
+                KeychainHelper.deletePassword()
+                hasStoredPassword = false
+                authError = "已儲存的密碼不正確（可能已在電腦端更改），請重新輸入"
+                needsAuth = true
+            } else {
+                authError = (dict["message"] as? String) ?? "密碼錯誤，請再試一次"
+                needsAuth = true
+            }
 
         case "sessions":
             let raw = dict["sessions"] as? [[String: Any]] ?? []
@@ -171,6 +258,7 @@ final class AgentClient: ObservableObject {
             }
 
         case "created":
+            pendingCreateKind = nil
             if let raw = dict["session"] as? [String: Any],
                let info = SessionInfo(json: raw) {
                 upsertSession(info)
@@ -198,6 +286,7 @@ final class AgentClient: ObservableObject {
             attachedIDs.remove(sessionID)
 
         case "error":
+            pendingCreateKind = nil
             lastError = (dict["message"] as? String) ?? "agent 回報未知的錯誤"
 
         default:
@@ -229,9 +318,13 @@ final class AgentClient: ObservableObject {
         }
     }
 
-    /// Send the password once for this connection. It is not stored.
+    /// Send a manually typed password for this connection. If the agent
+    /// accepts it, it becomes the stored Keychain password (auth_ok).
     func submitPassword(_ password: String) {
         authError = nil
+        suppressAutoReconnect = false
+        pendingManualPassword = password
+        usedStoredPassword = false
         sendJSON(["type": "auth", "password": password])
     }
 
@@ -240,8 +333,14 @@ final class AgentClient: ObservableObject {
         sendJSON(["type": "list"])
     }
 
+    /// The shell kind whose `create` request is still waiting for the
+    /// agent's `created` / `error` reply. Drives the spinner on the
+    /// new-window entry points and blocks duplicate create taps.
+    @Published private(set) var pendingCreateKind: ShellKind?
+
     func createSession(kind: ShellKind) {
-        guard isAuthenticated else { return }
+        guard isAuthenticated, pendingCreateKind == nil else { return }
+        pendingCreateKind = kind
         let cols = activeWindow?.lastCols ?? 80
         let rows = activeWindow?.lastRows ?? 24
         sendJSON(["type": "create", "shell": kind.rawValue, "cols": cols, "rows": rows])

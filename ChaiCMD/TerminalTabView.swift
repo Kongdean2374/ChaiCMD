@@ -82,7 +82,20 @@ struct TerminalTabView: View {
                 }
                 .padding(.vertical, 6)
             }
-            newWindowMenu
+            if let pending = client.pendingCreateKind {
+                // A create request is in flight: spin here and take the
+                // menu away until `created` / `error` comes back.
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                    Text(pending.label)
+                        .font(.caption)
+                        .foregroundStyle(.white)
+                }
+            } else {
+                newWindowMenu
+            }
         }
         .padding(.horizontal, 10)
         .background(Color(white: 0.08))
@@ -120,7 +133,7 @@ struct TerminalTabView: View {
                 Button {
                     client.createSession(kind: kind)
                 } label: {
-                    Label(kind.label, systemImage: kind.isAdmin ? "lock.shield" : "terminal")
+                    Label(kind.label, systemImage: "terminal")
                 }
             }
         } label: {
@@ -138,21 +151,33 @@ struct TerminalTabView: View {
                 .foregroundStyle(.gray)
             Text("還沒有開啟的視窗")
                 .foregroundStyle(.gray)
-            Menu {
-                ForEach(ShellKind.allCases) { kind in
-                    Button {
-                        client.createSession(kind: kind)
-                    } label: {
-                        Label(kind.label, systemImage: kind.isAdmin ? "lock.shield" : "terminal")
-                    }
+            if let pending = client.pendingCreateKind {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                    Text("正在建立 \(pending.label)…")
+                        .foregroundStyle(.white)
                 }
-            } label: {
-                Text("建立新視窗")
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 10)
-                    .background(Color.white.opacity(0.15))
-                    .clipShape(Capsule())
-                    .foregroundStyle(.white)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+            } else {
+                Menu {
+                    ForEach(ShellKind.allCases) { kind in
+                        Button {
+                            client.createSession(kind: kind)
+                        } label: {
+                            Label(kind.label, systemImage: "terminal")
+                        }
+                    }
+                } label: {
+                    Text("建立新視窗")
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .background(Color.white.opacity(0.15))
+                        .clipShape(Capsule())
+                        .foregroundStyle(.white)
+                }
             }
             Spacer()
         }
@@ -162,14 +187,18 @@ struct TerminalTabView: View {
     // MARK: - Not connected
 
     private var notConnected: some View {
-        VStack(spacing: 16) {
+        let isBusy = client.state == .connecting || client.state == .awaitingAuth
+        return VStack(spacing: 16) {
             Spacer()
             Image(systemName: "terminal")
                 .font(.system(size: 44))
                 .foregroundStyle(.gray)
-            Text(client.state == .connecting || client.state == .awaitingAuth
-                 ? "連線中…"
-                 : "尚未連線")
+            if isBusy {
+                ProgressView()
+                    .controlSize(.regular)
+                    .tint(.gray)
+            }
+            Text(isBusy ? "連線中…" : "尚未連線")
                 .foregroundStyle(.gray)
             Text("先到「連線」頁連上你的電腦並完成驗證，\n這裡就會變成電腦上的 CMD 視窗。")
                 .font(.footnote)
@@ -189,9 +218,11 @@ struct TerminalTabView: View {
     }
 }
 
-/// The area under the terminal for one window: the multi-line queue
-/// status bar (only while a queue is running) and the line-mode command
-/// editor. Observes the window so queue progress updates live.
+/// The area under the terminal for one window: a status bar (the
+/// multi-line queue progress while a queue is running, otherwise a
+/// 「等待回應…」 spinner after a sent line until output returns) and
+/// the line-mode command editor. Observes the window so the status
+/// updates live.
 private struct WindowInputArea: View {
     @ObservedObject var window: SessionWindow
     var onNeedsConfirmation: ([String]) -> Void
@@ -200,6 +231,9 @@ private struct WindowInputArea: View {
         VStack(spacing: 0) {
             if window.isQueueActive {
                 HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.yellow)
                     Text(window.queueProgressText ?? "逐行送出中…")
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.yellow)
@@ -209,6 +243,21 @@ private struct WindowInputArea: View {
                     }
                     .font(.caption)
                     .foregroundStyle(.red)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color(white: 0.12))
+            } else if window.isAwaitingResponse {
+                // A single line went out and no output has come back
+                // yet: spin until the first chunk arrives.
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.gray)
+                    Text("等待回應…")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.gray)
+                    Spacer()
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)

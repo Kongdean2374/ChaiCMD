@@ -17,8 +17,8 @@ targets:
       path: ChaiCMD/Info.plist
       properties:
         CFBundleDisplayName: CMD
-        CFBundleShortVersionString: "1.1.0"
-        CFBundleVersion: "2"
+        CFBundleShortVersionString: "1.2.0"
+        CFBundleVersion: "3"
         UILaunchScreen: {}
         UIUserInterfaceStyle: Dark
         UISupportedInterfaceOrientations:
@@ -34,6 +34,7 @@ targets:
             CFBundleIconFiles:
               - AppIcon60x60
         NSLocalNetworkUsageDescription: 連接到你自己電腦上執行的 CMD agent，在手機上操作電腦的 CMD / PowerShell 工作階段。
+        NSFaceIDUsageDescription: 使用 Face ID 解鎖 CMD，保護已儲存的連線密碼。
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
     dependencies:
@@ -42,8 +43,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: cc.chaihome.cmd
-        MARKETING_VERSION: "1.1.0"
-        CURRENT_PROJECT_VERSION: "2"
+        MARKETING_VERSION: "1.2.0"
+        CURRENT_PROJECT_VERSION: "3"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

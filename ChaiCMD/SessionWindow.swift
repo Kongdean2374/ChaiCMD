@@ -70,6 +70,13 @@ final class SessionWindow: ObservableObject, Identifiable {
     private var historyIndex: Int?
     private var draftBeforeHistory: String?
 
+    /// True after a line has been sent (single-line submit, bare CR, or
+    /// a queued line going out) until the first output chunk comes
+    /// back. Drives the 「等待回應…」 spinner in the status area. The
+    /// accessory keys (sendImmediate) deliberately never set this:
+    /// they act on a running program and need no indicator.
+    @Published private(set) var isAwaitingResponse: Bool = false
+
     // Multi-line queue state.
     @Published private(set) var isQueueActive: Bool = false
     @Published private(set) var queueProgressText: String?
@@ -127,6 +134,8 @@ final class SessionWindow: ObservableObject, Identifiable {
 
     func feed(_ bytes: ArraySlice<UInt8>) {
         guard !bytes.isEmpty else { return }
+        // Any output at all means the PC responded to the last line.
+        isAwaitingResponse = false
         hasReceivedOutput = true
         observeOutput(String(decoding: bytes, as: UTF8.self))
         if let view = terminalView {
@@ -161,6 +170,7 @@ final class SessionWindow: ObservableObject, Identifiable {
     /// and does not disturb the queue.
     func sendLine(_ line: String) {
         recordHistory(line)
+        isAwaitingResponse = true
         inputSender?(line + "\r")
     }
 
@@ -174,6 +184,7 @@ final class SessionWindow: ObservableObject, Identifiable {
     func submitDraft() -> SubmitOutcome {
         let raw = draftText
         if raw.isEmpty {
+            isAwaitingResponse = true
             inputSender?("\r")
             return .sent
         }
@@ -226,6 +237,7 @@ final class SessionWindow: ObservableObject, Identifiable {
         activitySeen = false
         lineInFlight = true
         queueSent += 1
+        isAwaitingResponse = true
         inputSender?(line + "\r")
         refreshQueueUI()
     }
