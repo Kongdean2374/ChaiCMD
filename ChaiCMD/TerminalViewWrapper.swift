@@ -42,12 +42,37 @@ import SwiftTerm
 ///     any other text (the library's documented behaviour for
 ///     .none) instead of being routed away.
 ///
-/// Selection (1.3.1): the 1.3.0 custom long-press-drag selection
-/// layer is REMOVED. Selection is SwiftTerm's built-in flow again —
-/// its own long-press opens the context menu, Select seeds a
-/// selection, and the range is then adjusted with the library's
-/// selection gesture (the native start/end handles) before Copy.
-/// Nothing in this wrapper touches the selection anymore.
+/// Tap semantics (1.3.2): the wrapper's tap recogniser now owns the
+/// whole plain-tap policy, because the library's own tap routing
+/// proved unreliable on device (its selection-clearing path sits
+/// behind a first-responder guard, so a tap spent on focusing never
+/// cleared the selection):
+///   - a tap while a selection is active clears it, through the
+///     library's PUBLIC hasActiveSelection / clearSelection()
+///     accessors (added by the library for exactly this embedder
+///     use);
+///   - a tap in the genuinely blank area below the last line of
+///     text resigns first responder (keyboard dismisses); a tap on
+///     text focuses as in 1.3.1. "Blank" is decided by
+///     SessionWindow's content-row estimate — see
+///     Coordinator.isBlankAreaTap for the exact rules;
+///   - the function bar's 收起鍵盤 button still dismisses too.
+///
+/// Selection (1.3.2): SwiftTerm 1.99.6's built-in selection was
+/// checked against its source and cannot deliver the iOS-native
+/// copy experience: its long-press (0.7 s) only opens a menu via
+/// UIMenuController — an API deprecated since iOS 16 — and never
+/// seeds a selection itself (selection starts from the menu's
+/// Select item); and its range adjustment is not the native
+/// grabber handles — the library paints its own handle marks and
+/// adjusts via panSelectionHandler, which only extends the range
+/// when a pan STARTS within ±3 columns / ±2 rows of an endpoint.
+/// On the user's device the long-press produced nothing at all.
+/// So precise selecting/copying lives in the entered window's
+/// 選取文字 page (TerminalTabView): a native UITextView over the
+/// window's plain-text snapshot, with 100% native iOS selection,
+/// handles and edit menu. The in-terminal selection stays at the
+/// library default, untouched apart from the tap-to-clear above.
 struct TerminalViewWrapper: UIViewRepresentable {
     let window: SessionWindow
     let client: AgentClient
@@ -97,13 +122,11 @@ struct TerminalViewWrapper: UIViewRepresentable {
         context.coordinator.isActive = isActive
         view.inputAccessoryView = context.coordinator.makeFunctionBar()
 
-        // Tap: ask for focus ourselves (see the type comment for why
-        // the library's tap-to-focus cannot be relied on).
-        // cancelsTouchesInView is false so the terminal's own tap
-        // handling (its menu, its selection dismissal) is unaffected.
-        // The tap deliberately does NOT resign first responder — in
-        // live mode the keyboard is dismissed with the bar's
-        // 收起鍵盤 button, not by tapping.
+        // Tap: the wrapper owns the plain-tap policy (focus, clear
+        // selection, blank-area keyboard dismissal — see the type
+        // comment). cancelsTouchesInView is false so the terminal's
+        // own recognisers (double/triple tap word/line selection,
+        // the library's single-tap) still see every tap as before.
         let tap = UITapGestureRecognizer(
             target: context.coordinator,
             action: #selector(Coordinator.terminalTapped(_:))
@@ -180,21 +203,65 @@ struct TerminalViewWrapper: UIViewRepresentable {
             self.onMultiLinePaste = onMultiLinePaste
         }
 
-        // MARK: Tap (focus)
+        // MARK: Tap (focus / clear selection / blank-area dismiss)
 
         @objc func terminalTapped(_ sender: UITapGestureRecognizer) {
             guard let view = sender.view as? TerminalView else { return }
-            // 1.3.1: the app asks for focus itself (see the type
-            // comment for why the library's tap-to-focus cannot be
-            // relied on). This recogniser is independent of the
-            // library's policy branches, so a tap on the active
-            // window's terminal always raises the keyboard. The
-            // selection is NOT touched here: clearing it is the
-            // library's own tap handling's job, and selection as a
-            // whole is the library's built-in flow again.
-            if isActive, !view.isFirstResponder {
+            // 1.3.2: a plain tap dismisses an active selection
+            // first, through the library's public accessors. The
+            // library's own tap-to-clear sits behind its
+            // first-responder guard (a tap spent on focusing returns
+            // before the clearing branch), so on device the
+            // selection box survived taps; this recogniser sees
+            // every tap unconditionally, so the clear is
+            // deterministic. A selection-adjusting drag is a pan,
+            // not a tap, and never reaches this handler.
+            if view.hasActiveSelection {
+                view.clearSelection()
+            }
+            guard isActive else { return }
+            if isBlankAreaTap(view: view, point: sender.location(in: view)) {
+                // Blank area below the text: the tap dismisses the
+                // keyboard (and any selection, cleared above).
+                if view.isFirstResponder {
+                    view.resignFirstResponder()
+                }
+            } else if !view.isFirstResponder {
+                // 1.3.1: the app asks for focus itself (see the
+                // type comment for why the library's tap-to-focus
+                // cannot be relied on).
                 view.becomeFirstResponder()
             }
+        }
+
+        /// Whether a tap landed in the empty area below the last
+        /// line of text — the only place a tap dismisses the
+        /// keyboard. Rules (an approximation, biased towards
+        /// treating area as text so a text tap can never dismiss):
+        /// - the window's content must fit within one screen
+        ///   (SessionWindow.estimatedContentRows <= lastRows); with
+        ///   more content than that, every visible row is text —
+        ///   including when scrolled into scrollback — and no blank
+        ///   area exists;
+        /// - the view must be resting at its normal offset (not
+        ///   scrolled up into history);
+        /// - the tap's row (from the view height and the current
+        ///   row count, the same geometry the grid is laid out by)
+        ///   must be at least one full row BELOW the estimate's
+        ///   last content row — the slack absorbs the estimate's
+        ///   off-by-a-row cases (the prompt line itself counts as
+        ///   content, and tapping IT is a text tap).
+        private func isBlankAreaTap(view: TerminalView, point: CGPoint) -> Bool {
+            let rows = window.lastRows
+            guard rows > 0,
+                  window.estimatedContentRows <= rows,
+                  view.contentOffset.y <= 1,
+                  view.bounds.height > 0
+            else { return false }
+            let cellHeight = view.bounds.height / CGFloat(rows)
+            guard cellHeight > 0 else { return false }
+            let tapRow = Int(floor(point.y / cellHeight))
+            return tapRow >= window.estimatedContentRows + 1
         }
 
         // MARK: TerminalViewDelegate

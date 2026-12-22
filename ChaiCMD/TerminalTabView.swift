@@ -31,6 +31,9 @@ struct TerminalTabView: View {
     @State private var pendingMultiLineWindow: SessionWindow?
     @State private var showMultiLineConfirm = false
 
+    /// The window whose 選取文字 page is open (1.3.2), if any.
+    @State private var textSelectionWindow: SessionWindow?
+
     var body: some View {
         Group {
             if client.isAuthenticated {
@@ -52,6 +55,9 @@ struct TerminalTabView: View {
             }
         } message: {
             Text("即將逐行送出 \(pendingMultiLine.count) 行指令：送出一行後，會等電腦跑完、出現提示字元才送下一行。這個確認只在手機端出現，電腦端不會有任何提示。")
+        }
+        .sheet(item: $textSelectionWindow) { window in
+            WindowTextView(window: window)
         }
     }
 
@@ -123,6 +129,17 @@ struct TerminalTabView: View {
                 }
             }
             Spacer()
+            Button {
+                textSelectionWindow = window
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "text.selection")
+                    Text("選取文字")
+                }
+                .font(.subheadline)
+                .foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
             Button {
                 client.closeWindow(window)
             } label: {

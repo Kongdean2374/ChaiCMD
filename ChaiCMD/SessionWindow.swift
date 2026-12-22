@@ -52,6 +52,57 @@ final class SessionWindow: ObservableObject, Identifiable {
     /// content instead of duplicating it (see PROTOCOL.md).
     private(set) var hasReceivedOutput = false
 
+    /// Output bytes received but not yet fed into the attached terminal
+    /// view because the user is actively scrolling (1.3.2). While a
+    /// scroll drag or its deceleration coast is in progress, every byte
+    /// fed into SwiftTerm grows its contentSize and re-runs its scroll
+    /// bookkeeping (row-quantised yDisp re-derivation plus an at-bottom
+    /// check against a moving maximum), which fights the pixel-based
+    /// scroll offset — on device the visible rows snapped up and down
+    /// while the user scrolled through streaming output. So bytes that
+    /// arrive mid-gesture wait here (they are already in the local
+    /// buffer and in the preview/prompt machinery; only the VIEW is
+    /// deferred) and are flushed in one go once the scroll settles,
+    /// when the library positions the viewport exactly once. A generous
+    /// cap flushes anyway so a minutes-long scroll through a firehose
+    /// cannot defer output without bound.
+    private var pendingViewBytes: [UInt8] = []
+    private var pendingFlushScheduled = false
+    private static let pendingViewByteCap = 1_000_000
+
+    // MARK: Content-row estimate (for blank-area taps, 1.3.2)
+    //
+    // A small terminal-stream model over the received bytes: it tracks
+    // the cursor row as output arrives (newlines, wraps at the current
+    // column count, and the common CSI cursor/clear commands) and
+    // remembers the deepest row touched. `estimatedContentRows` is
+    // therefore how many screen rows the window's content occupies,
+    // counting from the start of the stream. TerminalViewWrapper uses
+    // it to recognise taps in the empty area below the last line of
+    // text: when the estimate fits within one screen (lastRows), the
+    // rows below it are genuinely blank.
+    //
+    // It is an approximation, biased to OVERcount (treated as text =
+    // keep the keyboard): non-ASCII glyphs count as double width,
+    // unmodelled escape effects are ignored rather than subtracted.
+    // Full-screen TUIs that paint by absolute cursor addressing can
+    // still skew it; the failure mode there is that a blank tap keeps
+    // focus instead of dismissing the keyboard — never the reverse.
+    private var estRow = 0
+    private var estMaxRow = 0
+    private var estCol = 0
+    private enum EstEscapeState {
+        case ground
+        case esc
+        case csi(params: String)
+        case osc
+        case oscEsc
+    }
+    private var estEscapeState: EstEscapeState = .ground
+
+    /// Rows of content the received stream occupies (see above).
+    var estimatedContentRows: Int { estMaxRow + 1 }
+
     /// Last known terminal size, used as the initial size for new sessions.
     var lastCols: Int = 80
     var lastRows: Int = 24
@@ -131,9 +182,16 @@ final class SessionWindow: ObservableObject, Identifiable {
             // received so far. (The same instance re-attaching still
             // holds its content and must not be fed twice.)
             fedView = view
+            // The rebuild covers everything ever received, including
+            // anything still waiting in the scroll gate.
+            pendingViewBytes.removeAll()
             if !localBuffer.isEmpty {
                 view.feed(byteArray: localBuffer[...])
             }
+        } else {
+            // The same view came back: hand it anything the scroll
+            // gate is still holding.
+            flushPendingToView()
         }
     }
 
@@ -151,11 +209,198 @@ final class SessionWindow: ObservableObject, Identifiable {
         let text = String(decoding: bytes, as: UTF8.self)
         observeOutput(text)
         appendRecentRaw(text)
+        updateContentEstimate(bytes)
         localBuffer.append(contentsOf: bytes)
         if localBuffer.count > localBufferLimit {
             trimLocalBuffer()
         }
-        terminalView?.feed(byteArray: bytes)
+        // The view is fed through the scroll gate (see pendingViewBytes):
+        // bytes that arrive while the user is scrolling are held back
+        // and flushed once the scroll settles, so streaming output can
+        // never move the rows the user is reading mid-gesture.
+        pendingViewBytes.append(contentsOf: bytes)
+        flushPendingToView()
+    }
+
+    /// Feed whatever the scroll gate is holding into the attached
+    /// view — unless the user is still dragging or coasting, in which
+    /// case a retry is scheduled. The gate keys off the scroll view's
+    /// own state (isTracking / isDecelerating), the same window in
+    /// which SwiftTerm's own scroller refuses to reposition.
+    private func flushPendingToView() {
+        guard let view = terminalView, !pendingViewBytes.isEmpty else { return }
+        if pendingViewBytes.count <= Self.pendingViewByteCap,
+           view.isTracking || view.isDecelerating {
+            schedulePendingFlushRetry()
+            return
+        }
+        let out = pendingViewBytes
+        pendingViewBytes.removeAll()
+        view.feed(byteArray: out[...])
+    }
+
+    private func schedulePendingFlushRetry() {
+        guard !pendingFlushScheduled else { return }
+        pendingFlushScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard let self else { return }
+            self.pendingFlushScheduled = false
+            self.flushPendingToView()
+        }
+    }
+
+    /// The window's whole received output as plain text, for the
+    /// native text-selection page (TerminalTabView's 選取文字 sheet):
+    /// ANSI escapes stripped, CRLF normalised to LF, and any remaining
+    /// lone CR turned into a line break as well — a CR in the stream
+    /// usually starts an overwrite of the current line (spinners,
+    /// progress), and for a copy-oriented snapshot keeping the text
+    /// on its own line beats silently merging or dropping it. Other
+    /// control characters (BEL, backspace echoes of line editing,
+    /// …) are dropped.
+    func plainTextSnapshot() -> String {
+        let raw = String(decoding: localBuffer, as: UTF8.self)
+        var text = stripANSIEscapes(raw)
+        text = text.replacingOccurrences(of: "\r\n", with: "\n")
+        text = text.replacingOccurrences(of: "\r", with: "\n")
+        var result = ""
+        result.unicodeScalars.append(contentsOf: text.unicodeScalars.filter {
+            $0 == "\n" || $0 == "\t"
+                || !CharacterSet.controlCharacters.contains($0)
+        })
+        return result
+    }
+
+    // MARK: - Content-row estimate
+
+    /// Advance the content-row model (see estimatedContentRows) over
+    /// one received chunk. Runs on the raw bytes so escape sequences
+    /// split across chunks are handled by the persistent state.
+    private func updateContentEstimate(_ bytes: ArraySlice<UInt8>) {
+        let cols = max(lastCols, 1)
+        for byte in bytes {
+            switch estEscapeState {
+            case .ground:
+                switch byte {
+                case 0x1B:
+                    estEscapeState = .esc
+                case 0x0A: // LF: next row (ConPTY emits CRLF pairs)
+                    estRow += 1
+                    estCol = 0
+                    estMaxRow = max(estMaxRow, estRow)
+                case 0x0D: // CR
+                    estCol = 0
+                case 0x08: // BS
+                    estCol = max(0, estCol - 1)
+                case 0x09: // TAB: next multiple-of-8 stop
+                    estCol = (estCol / 8 + 1) * 8
+                    wrapEstimateIfNeeded(cols: cols)
+                case 0x20...0x7E: // printable ASCII
+                    estCol += 1
+                    wrapEstimateIfNeeded(cols: cols)
+                default:
+                    // UTF-8 lead bytes stand for one glyph, counted
+                    // double width (CJK assumption — overcounting is
+                    // the safe direction); continuation bytes and
+                    // other control characters take no space.
+                    if byte >= 0xC0 {
+                        estCol += 2
+                        wrapEstimateIfNeeded(cols: cols)
+                    }
+                }
+            case .esc:
+                switch byte {
+                case 0x5B: // [
+                    estEscapeState = .csi(params: "")
+                case 0x5D, 0x50, 0x58, 0x5E, 0x5F: // ] P X ^ _
+                    estEscapeState = .osc
+                case 0x4D: // RI: cursor up
+                    estRow = max(0, estRow - 1)
+                    estEscapeState = .ground
+                case 0x44: // IND: cursor down
+                    estRow += 1
+                    estMaxRow = max(estMaxRow, estRow)
+                    estEscapeState = .ground
+                case 0x45: // NEL: next line
+                    estRow += 1
+                    estCol = 0
+                    estMaxRow = max(estMaxRow, estRow)
+                    estEscapeState = .ground
+                case 0x63: // RIS: full reset
+                    estRow = 0
+                    estMaxRow = 0
+                    estCol = 0
+                    estEscapeState = .ground
+                default:
+                    estEscapeState = .ground
+                }
+            case .csi(let params):
+                if (0x30...0x3F).contains(byte) {
+                    estEscapeState = .csi(
+                        params: params + String(UnicodeScalar(byte)))
+                } else if (0x40...0x7E).contains(byte) {
+                    applyCSI(final: byte, params: params)
+                    estEscapeState = .ground
+                }
+                // Intermediate bytes (0x20...0x2F) are simply skipped.
+            case .osc:
+                if byte == 0x07 {
+                    estEscapeState = .ground
+                } else if byte == 0x1B {
+                    estEscapeState = .oscEsc
+                }
+            case .oscEsc:
+                if byte == 0x5B {
+                    estEscapeState = .csi(params: "")
+                } else if byte == 0x5D {
+                    estEscapeState = .osc
+                } else {
+                    estEscapeState = .ground
+                }
+            }
+        }
+    }
+
+    private func wrapEstimateIfNeeded(cols: Int) {
+        while estCol >= cols {
+            estRow += 1
+            estCol -= cols
+        }
+        estMaxRow = max(estMaxRow, estRow)
+    }
+
+    /// Apply a completed CSI sequence to the row model. Only the
+    /// commands that move the cursor between rows or clear the screen
+    /// matter for a content-extent estimate.
+    private func applyCSI(final byte: UInt8, params: String) {
+        let first = params.split(separator: ";").first
+            .flatMap { Int($0) }
+        switch byte {
+        case 0x4A: // J: erase in display — 2/3 clear the screen
+            if first == 2 || first == 3 {
+                estRow = 0
+                estMaxRow = 0
+                estCol = 0
+            }
+        case 0x48, 0x66: // H / f: absolute cursor position (row;col)
+            estRow = max(0, (first ?? 1) - 1)
+            estCol = 0
+            estMaxRow = max(estMaxRow, estRow)
+        case 0x41: // A: cursor up
+            estRow = max(0, estRow - (first ?? 1))
+        case 0x42, 0x45: // B / E: cursor down [to next line start]
+            estRow += first ?? 1
+            if byte == 0x45 { estCol = 0 }
+            estMaxRow = max(estMaxRow, estRow)
+        case 0x46: // F: cursor up to line start
+            estRow = max(0, estRow - (first ?? 1))
+            estCol = 0
+        case 0x64: // d: absolute row
+            estRow = max(0, (first ?? 1) - 1)
+            estMaxRow = max(estMaxRow, estRow)
+        default:
+            break
+        }
     }
 
     func feed(text: String) {
@@ -175,6 +420,17 @@ final class SessionWindow: ObservableObject, Identifiable {
             cut += 1 // consume the newline itself
         } else {
             cut = excess
+        }
+        // Keep the content-row estimate roughly in step: the trimmed
+        // prefix's newlines stop counting as occupied rows. (Wraps in
+        // the trimmed part are not subtracted — a small overcount,
+        // which is the estimate's safe direction.)
+        let trimmedLines = localBuffer[..<cut].reduce(0) {
+            $0 + ($1 == 0x0A ? 1 : 0)
+        }
+        if trimmedLines > 0 {
+            estRow = max(0, estRow - trimmedLines)
+            estMaxRow = max(0, estMaxRow - trimmedLines)
         }
         localBuffer.removeFirst(cut)
     }
@@ -199,11 +455,15 @@ final class SessionWindow: ObservableObject, Identifiable {
         hasReceivedOutput = true
         appendRecentRaw(line)
         let bytes = Array(line.utf8)
+        updateContentEstimate(bytes[...])
         localBuffer.append(contentsOf: bytes)
         if localBuffer.count > localBufferLimit {
             trimLocalBuffer()
         }
-        terminalView?.feed(text: line)
+        // Through the same scroll gate as real output, so the note
+        // lands after anything already held back, in stream order.
+        pendingViewBytes.append(contentsOf: bytes)
+        flushPendingToView()
     }
 
     /// Clear the visible screen and scrollback. Called right before a
@@ -214,7 +474,17 @@ final class SessionWindow: ObservableObject, Identifiable {
         recentRawText = ""
         // The detection tail must only contain post-replay output.
         outputTail.removeAll()
-        terminalView?.feed(text: "\u{1B}[3J\u{1B}[2J\u{1B}[H")
+        // The content-row estimate restarts with the cleared screen;
+        // the replay that follows rebuilds it.
+        estRow = 0
+        estMaxRow = 0
+        estCol = 0
+        estEscapeState = .ground
+        // Anything the scroll gate still holds is pre-clear content:
+        // drop it, then queue the clear sequence itself so the view
+        // (and the replay behind it) stays in order.
+        pendingViewBytes = Array("\u{1B}[3J\u{1B}[2J\u{1B}[H".utf8)
+        flushPendingToView()
     }
 
     // MARK: - Sending
