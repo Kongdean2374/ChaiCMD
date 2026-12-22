@@ -15,11 +15,15 @@ import UIKit
 ///   lines.
 ///
 /// The inputAccessoryView is a DeskIn-style key bar (Esc / Tab /
-/// Ctrl+C / Ctrl+Z / history / newline / dismiss). It rides along with
-/// the keyboard and disappears with it, which is the native accessory
-/// behaviour. Accessory keys act immediately — they exist to control a
-/// running program — so they bypass line mode, except ↑/↓ which only
-/// fill the editor from the local command history.
+/// Ctrl+C / Ctrl+Z / paste / history / newline / dismiss). It rides
+/// along with the keyboard and disappears with it, which is the native
+/// accessory behaviour. Accessory keys act immediately — they exist to
+/// control a running program — so they bypass line mode, except ↑/↓
+/// which only fill the editor from the local command history, and 貼上
+/// which inserts the pasteboard text into the editor, verbatim, at the
+/// cursor (it is a local edit like ↑/↓, not a send: a multi-line paste
+/// just becomes a multi-line draft and goes through the usual
+/// confirmation + line-by-line queue when the user submits).
 struct CommandInputView: UIViewRepresentable {
     let window: SessionWindow
     /// Called when a Return submit turns out to be a multi-line draft.
@@ -89,6 +93,9 @@ struct CommandInputView: UIViewRepresentable {
         weak var textView: UITextView?
         var currentWindowID: String?
         var lastDraftVersion: Int = 0
+        weak var pasteButton: UIButton?
+        private var pasteboardObserverInstalled = false
+        private var pasteFeedbackWorkItem: DispatchWorkItem?
 
         init(window: SessionWindow, onNeedsConfirmation: @escaping ([String]) -> Void) {
             self.window = window
@@ -114,6 +121,12 @@ struct CommandInputView: UIViewRepresentable {
 
         func textViewDidChange(_ textView: UITextView) {
             window.draftText = textView.text ?? ""
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            // The pasteboard may have changed while the keyboard was
+            // down; re-check the Paste button's enabled state.
+            refreshPasteButton()
         }
 
         private func handleReturn() {
@@ -173,6 +186,18 @@ struct CommandInputView: UIViewRepresentable {
             stack.addArrangedSubview(makeButton("Ctrl+Z") { [weak self] in
                 self?.window.sendImmediate("\u{1A}")
             })
+            // Paste inserts the pasteboard text into the editor at the
+            // cursor, verbatim; it never sends by itself. The button is
+            // disabled while the pasteboard holds no text (tracked via
+            // UIPasteboard.changedNotification + hasStrings, neither of
+            // which reads the actual contents).
+            let paste = makeButton("貼上") { [weak self] in
+                self?.pasteFromClipboard()
+            }
+            pasteButton = paste
+            stack.addArrangedSubview(paste)
+            installPasteboardObserverIfNeeded()
+            refreshPasteButton()
             // History keys only fill the editor; they never send.
             stack.addArrangedSubview(makeButton("↑") { [weak self] in
                 guard let self, let text = self.window.historyBack() else { return }
@@ -222,6 +247,81 @@ struct CommandInputView: UIViewRepresentable {
             textView.selectedRange = NSRange(
                 location: (text as NSString).length, length: 0
             )
+        }
+
+        // MARK: Paste button
+
+        /// Insert the pasteboard's text into the editor at the cursor,
+        /// byte for byte: no trimming, no line-ending conversion, no
+        /// smart punctuation (the editor has autocorrect/smart quotes
+        /// off, and this path adds none of its own). Done by direct
+        /// text manipulation — the same technique as insertNewline() —
+        /// so pasted text can never be mistaken for keystrokes by
+        /// shouldChangeTextIn: a pasted "\n" is just draft text, never
+        /// a submit. A multi-line paste therefore lands in the draft
+        /// untouched and, when the user submits it, goes through the
+        /// existing multi-line confirmation and line-by-line queue.
+        private func pasteFromClipboard() {
+            guard let textView else { return }
+            guard let text = UIPasteboard.general.string, !text.isEmpty else {
+                flashPasteFeedback()
+                return
+            }
+            let current = textView.text ?? ""
+            let range = textView.selectedRange
+            let newText = (current as NSString)
+                .replacingCharacters(in: range, with: text)
+            textView.text = newText
+            window.draftText = newText
+            textView.selectedRange = NSRange(
+                location: range.location + (text as NSString).length, length: 0
+            )
+        }
+
+        /// The button was tapped with nothing usable on the pasteboard
+        /// (normally unreachable — the button is disabled then — but
+        /// the pasteboard can change between the state check and the
+        /// tap): flash a short explanation in place of the title.
+        private func flashPasteFeedback() {
+            guard pasteButton != nil else { return }
+            pasteFeedbackWorkItem?.cancel()
+            setPasteButtonTitle("剪貼簿無文字")
+            let item = DispatchWorkItem { [weak self] in
+                self?.setPasteButtonTitle("貼上")
+            }
+            pasteFeedbackWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: item)
+        }
+
+        private func setPasteButtonTitle(_ title: String) {
+            guard let button = pasteButton else { return }
+            var config = button.configuration
+            config?.title = title
+            button.configuration = config
+        }
+
+        /// Enable 貼上 only while the pasteboard holds text.
+        /// hasStrings is a detection-only API: it does not read the
+        /// contents, so merely tracking state never triggers the iOS
+        /// pasteboard access prompt — the contents are only read on an
+        /// actual tap, in pasteFromClipboard().
+        private func refreshPasteButton() {
+            pasteButton?.isEnabled = UIPasteboard.general.hasStrings
+        }
+
+        private func installPasteboardObserverIfNeeded() {
+            guard !pasteboardObserverInstalled else { return }
+            pasteboardObserverInstalled = true
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(pasteboardChanged),
+                name: UIPasteboard.changedNotification,
+                object: nil
+            )
+        }
+
+        @objc private func pasteboardChanged() {
+            refreshPasteButton()
         }
 
         /// Insert a newline at the cursor, for composing a multi-line

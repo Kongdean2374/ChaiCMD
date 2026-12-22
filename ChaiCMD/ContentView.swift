@@ -10,8 +10,8 @@ struct ContentView: View {
     @StateObject private var client = AgentClient()
     @StateObject private var lock = AppLockManager()
     @State private var selectedTab: AppTab = .terminal
-    /// Password being typed in the auth alert. Kept in view-local state
-    /// and cleared on submit/cancel; AgentClient moves it into the
+    /// Password being typed in the auth prompt sheet. Kept in view-local
+    /// state and cleared on submit/cancel; AgentClient moves it into the
     /// Keychain only after the agent accepts it.
     @State private var passwordInput = ""
     @Environment(\.scenePhase) private var scenePhase
@@ -64,6 +64,39 @@ struct ContentView: View {
         )
     }
 
+    /// Presentation state for the password prompt sheet. The getter
+    /// follows `client.needsAuth`; the setter only runs when the sheet
+    /// itself dismisses the presentation (swipe-down), which is treated
+    /// as pressing 取消. Programmatic dismissal (auth_ok, or the prompt's
+    /// own buttons) changes `needsAuth` directly and never lands here,
+    /// so a successful 解鎖 is never mistaken for a cancel.
+    private var passwordPromptPresented: Binding<Bool> {
+        Binding(
+            get: { client.needsAuth },
+            set: { presented in
+                if !presented && client.needsAuth {
+                    cancelPasswordPrompt()
+                }
+            }
+        )
+    }
+
+    /// 「解鎖」: send the typed password and dismiss the prompt, exactly
+    /// like the old alert — if the agent rejects it, `auth_failed` sets
+    /// `needsAuth` again and the sheet re-appears showing the error.
+    private func submitPasswordFromPrompt() {
+        client.submitPassword(passwordInput)
+        passwordInput = ""
+        client.needsAuth = false
+    }
+
+    /// 「取消」 (button or swipe-dismiss): forget the typed password and
+    /// drop the connection, like the old alert's cancel button.
+    private func cancelPasswordPrompt() {
+        passwordInput = ""
+        client.disconnect()
+    }
+
     private var tabContent: some View {
         TabView(selection: $selectedTab) {
             TerminalTabView(client: client, selectedTab: $selectedTab)
@@ -78,21 +111,76 @@ struct ContentView: View {
                 .tabItem { Label("連線", systemImage: "network") }
                 .tag(AppTab.connection)
         }
-        .alert("需要密碼", isPresented: $client.needsAuth) {
-            SecureField("PIN 或密碼", text: $passwordInput)
-            Button("解鎖") {
-                client.submitPassword(passwordInput)
-                passwordInput = ""
+        .sheet(isPresented: passwordPromptPresented) {
+            PasswordPromptView(
+                client: client,
+                passwordInput: $passwordInput,
+                onSubmit: submitPasswordFromPrompt,
+                onCancel: cancelPasswordPrompt
+            )
+        }
+    }
+}
+
+/// Dedicated password prompt, presented as a sheet instead of the old
+/// alert so the field can use the numeric pad — the connection password
+/// is digits-only, and an alert's text field cannot choose a keyboard.
+/// The number pad has no return key, so submission is the 解鎖 button
+/// only, as intended.
+private struct PasswordPromptView: View {
+    @ObservedObject var client: AgentClient
+    @Binding var passwordInput: String
+    let onSubmit: () -> Void
+    let onCancel: () -> Void
+    @FocusState private var fieldFocused: Bool
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 20) {
+                Image(systemName: "lock.shield")
+                    .font(.system(size: 44))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 36)
+
+                if let error = client.authError {
+                    Text(error)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
+                } else {
+                    Text("電腦端要求驗證。輸入你在電腦端設定的 PIN 或密碼；驗證成功後會存入 Keychain，之後連線自動帶入。")
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+
+                SecureField("PIN 或密碼", text: $passwordInput)
+                    .keyboardType(.numberPad)
+                    .focused($fieldFocused)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(
+                        Color(uiColor: .secondarySystemBackground),
+                        in: RoundedRectangle(cornerRadius: 10)
+                    )
+
+                Spacer()
             }
-            Button("取消", role: .cancel) {
-                passwordInput = ""
-                client.disconnect()
+            .padding(.horizontal, 24)
+            .navigationTitle("需要密碼")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { onCancel() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("解鎖") { onSubmit() }
+                        .fontWeight(.semibold)
+                }
             }
-        } message: {
-            if let error = client.authError {
-                Text(error)
-            } else {
-                Text("電腦端要求驗證。輸入你在電腦端設定的 PIN 或密碼；驗證成功後會存入 Keychain，之後連線自動帶入。")
+            .onAppear {
+                // A sheet needs a beat before its field can take focus.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    fieldFocused = true
+                }
             }
         }
     }
