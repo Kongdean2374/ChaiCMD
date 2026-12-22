@@ -1,18 +1,32 @@
 import SwiftUI
 
-/// Terminal tab: a black CMD window with a chip bar for switching
-/// between open windows and a menu to create new ones.
+/// Terminal tab (1.3.0): a window grid over a live terminal stack.
 ///
-/// Since 1.1.0 the terminal itself is display-only; underneath it sits
-/// the line-mode command editor (WindowInputArea) where commands are
-/// composed locally and sent on Return.
+/// The tab has two faces:
+/// - The GRID (default): cards for every open window — the agent's
+///   session list is the single source of truth, filtered to sessions
+///   that are running or still have a local window. A card shows the
+///   shell, start time, running/closed state and a live text preview
+///   of the window's latest output. The + in the header creates a new
+///   window. The empty state appears ONLY when no window is open.
+/// - The ENTERED window: a full-screen live terminal (live input —
+///   typing appears right after the prompt, like a real CMD window)
+///   with a slim top bar to go back to the grid or close the window.
+///
+/// The terminal views for ALL open windows stay mounted at all times
+/// underneath the grid (invisible and untouchable there). This is
+/// load-bearing: the agent replays a session's scrollback only once
+/// per connection, so a dismantled view could not be rebuilt by
+/// re-attaching — keeping the views mounted (and SessionWindow's
+/// local buffer as a second line of defence) is what makes window
+/// switching lossless.
 struct TerminalTabView: View {
     @ObservedObject var client: AgentClient
     @Binding var selectedTab: AppTab
 
-    /// Multi-line draft awaiting the user's confirmation, and the window
-    /// it belongs to (the active window could change while the alert is
-    /// up, so it is captured alongside).
+    /// Multi-line paste awaiting the user's confirmation, and the
+    /// window it belongs to (captured alongside, since the entered
+    /// window could change while the alert is up).
     @State private var pendingMultiLine: [String] = []
     @State private var pendingMultiLineWindow: SessionWindow?
     @State private var showMultiLineConfirm = false
@@ -20,7 +34,7 @@ struct TerminalTabView: View {
     var body: some View {
         Group {
             if client.isAuthenticated {
-                terminalContent
+                layeredContent
             } else {
                 notConnected
             }
@@ -41,90 +55,148 @@ struct TerminalTabView: View {
         }
     }
 
-    // MARK: - Connected
+    // MARK: - Layered content
 
-    private var terminalContent: some View {
+    private var layeredContent: some View {
+        ZStack {
+            terminalStack
+            if client.enteredWindowID == nil {
+                gridView
+            }
+        }
+    }
+
+    /// The live terminal area. Always mounted while authenticated —
+    /// even while the grid covers it — so no TerminalView is ever
+    /// dismantled by switching between the grid and a window.
+    private var terminalStack: some View {
         VStack(spacing: 0) {
-            windowBar
-            Divider().background(Color.white.opacity(0.2))
-            if client.windows.isEmpty {
-                emptyState
-            } else {
-                ZStack {
-                    ForEach(client.windows) { window in
-                        TerminalViewWrapper(
-                            window: window,
-                            client: client,
-                            isActive: window.id == client.activeWindowID
-                        )
-                        .opacity(window.id == client.activeWindowID ? 1 : 0)
-                        .allowsHitTesting(window.id == client.activeWindowID)
-                    }
-                }
-                if let active = client.activeWindow {
-                    WindowInputArea(window: active) { lines in
+            if let entered = client.enteredWindow {
+                enteredTopBar(for: entered)
+                WindowStatusStrip(window: entered)
+            }
+            ZStack {
+                ForEach(client.windows) { window in
+                    TerminalViewWrapper(
+                        window: window,
+                        client: client,
+                        isActive: window.id == client.activeWindowID
+                    ) { win, lines in
                         pendingMultiLine = lines
-                        pendingMultiLineWindow = active
+                        pendingMultiLineWindow = win
                         showMultiLineConfirm = true
                     }
+                    .opacity(window.id == client.activeWindowID ? 1 : 0)
+                    .allowsHitTesting(window.id == client.activeWindowID)
                 }
             }
         }
+        .background(Color.black)
     }
 
-    private var windowBar: some View {
-        HStack(spacing: 8) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(client.windows) { window in
-                        chip(for: window)
-                    }
+    private func enteredTopBar(for window: SessionWindow) -> some View {
+        HStack(spacing: 12) {
+            Button {
+                client.exitToGrid()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                    Text("視窗")
                 }
-                .padding(.vertical, 6)
+                .font(.body)
             }
-            if let pending = client.pendingCreateKind {
-                // A create request is in flight: spin here and take the
-                // menu away until `created` / `error` comes back.
-                HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(.white)
-                    Text(pending.label)
-                        .font(.caption)
-                        .foregroundStyle(.white)
+            .buttonStyle(.plain)
+            .foregroundStyle(.white)
+            Spacer()
+            HStack(spacing: 8) {
+                Text(window.session.shell.label)
+                    .font(.system(.subheadline, design: .monospaced))
+                    .foregroundStyle(.white)
+                if window.isClosed {
+                    Text("已結束")
+                        .font(.caption2)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.25))
+                        .clipShape(Capsule())
+                        .foregroundStyle(.orange)
                 }
-            } else {
-                newWindowMenu
             }
-        }
-        .padding(.horizontal, 10)
-        .background(Color(white: 0.08))
-    }
-
-    private func chip(for window: SessionWindow) -> some View {
-        let isActive = window.id == client.activeWindowID
-        return HStack(spacing: 6) {
-            Text(window.session.shell.label)
-                .font(.system(.caption, design: .monospaced))
-                .onTapGesture { client.activate(window) }
-            if window.isClosed {
-                Text("已結束")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-            }
+            Spacer()
             Button {
                 client.closeWindow(window)
             } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2)
+                Image(systemName: "xmark.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.gray)
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(isActive ? Color.white.opacity(0.22) : Color.white.opacity(0.08))
-        .clipShape(Capsule())
-        .foregroundStyle(.white)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color(white: 0.08))
+    }
+
+    // MARK: - Grid
+
+    /// Sessions shown as cards: running ones, plus closed ones that
+    /// still have a local window open. (Closed sessions without a
+    /// window belong to the History tab's transcripts.)
+    private var gridSessions: [SessionInfo] {
+        client.sessions.filter { session in
+            session.isRunning || client.windows.contains { $0.id == session.id }
+        }
+    }
+
+    private var gridView: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("終端機")
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(.white)
+                Spacer()
+                if let pending = client.pendingCreateKind {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                        Text(pending.label)
+                            .font(.caption)
+                            .foregroundStyle(.white)
+                    }
+                } else {
+                    newWindowMenu
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            if gridSessions.isEmpty {
+                emptyState
+            } else {
+                ScrollView {
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 12),
+                            GridItem(.flexible(), spacing: 12),
+                        ],
+                        spacing: 12
+                    ) {
+                        ForEach(gridSessions) { session in
+                            WindowCard(
+                                session: session,
+                                window: client.windows.first { $0.id == session.id },
+                                client: client
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black)
     }
 
     private var newWindowMenu: some View {
@@ -138,7 +210,7 @@ struct TerminalTabView: View {
             }
         } label: {
             Image(systemName: "plus.circle.fill")
-                .font(.title3)
+                .font(.title)
                 .foregroundStyle(.white)
         }
     }
@@ -218,53 +290,141 @@ struct TerminalTabView: View {
     }
 }
 
-/// The area under the terminal for one window: a status bar (the
-/// multi-line queue progress while a queue is running, otherwise a
-/// 「等待回應…」 spinner after a sent line until output returns) and
-/// the line-mode command editor. Observes the window so the status
-/// updates live.
-private struct WindowInputArea: View {
-    @ObservedObject var window: SessionWindow
-    var onNeedsConfirmation: ([String]) -> Void
+/// One window's card in the grid. The live preview lives in its own
+/// subview so it can observe the SessionWindow when one exists.
+private struct WindowCard: View {
+    let session: SessionInfo
+    let window: SessionWindow?
+    @ObservedObject var client: AgentClient
 
     var body: some View {
-        VStack(spacing: 0) {
-            if window.isQueueActive {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(.yellow)
-                    Text(window.queueProgressText ?? "逐行送出中…")
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.yellow)
-                    Spacer()
-                    Button("停止排隊") {
-                        window.cancelQueue()
-                    }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "terminal")
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(.gray)
+                Text(session.shell.label)
+                    .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+                if let window {
+                    Button {
+                        client.closeWindow(window)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                            .foregroundStyle(.gray)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color(white: 0.12))
-            } else if window.isAwaitingResponse {
-                // A single line went out and no output has come back
-                // yet: spin until the first chunk arrives.
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(.gray)
-                    Text("等待回應…")
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.gray)
-                    Spacer()
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color(white: 0.12))
             }
-            Divider().background(Color.white.opacity(0.2))
-            CommandInputView(window: window, onNeedsConfirmation: onNeedsConfirmation)
+            Text(session.createdAtText)
+                .font(.caption2)
+                .foregroundStyle(.gray)
+            statusBadge
+            preview
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(white: 0.09))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(Color.white.opacity(0.1), lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 14))
+        .onTapGesture {
+            client.openWindow(for: session)
+        }
+    }
+
+    private var statusBadge: some View {
+        let running = window.map { !$0.isClosed } ?? session.isRunning
+        return Text(running ? "執行中" : "已結束")
+            .font(.caption2)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(running ? Color.green.opacity(0.22) : Color.gray.opacity(0.25))
+            .clipShape(Capsule())
+            .foregroundStyle(running ? .green : .gray)
+    }
+
+    @ViewBuilder
+    private var preview: some View {
+        if let window {
+            WindowPreview(window: window)
+        } else {
+            Text("點按開啟")
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.gray)
+        }
+    }
+}
+
+/// A card's live text preview: the last few non-empty output lines,
+/// ANSI escapes stripped, following the window's output as it arrives.
+private struct WindowPreview: View {
+    @ObservedObject var window: SessionWindow
+
+    var body: some View {
+        let lines = window.previewLines
+        if lines.isEmpty {
+            Text(window.isClosed ? "（無文字紀錄）" : "尚無輸出")
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.gray)
+        } else {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                    Text(line)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(Color(white: 0.75))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+        }
+    }
+}
+
+/// The slim status strip under the entered window's top bar: the
+/// multi-line paste queue progress while a queue runs, otherwise a
+/// 「等待回應…」 spinner between a submitted line and the first
+/// output chunk. Renders nothing when neither applies.
+private struct WindowStatusStrip: View {
+    @ObservedObject var window: SessionWindow
+
+    var body: some View {
+        if window.isQueueActive {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(.yellow)
+                Text(window.queueProgressText ?? "逐行送出中…")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.yellow)
+                Spacer()
+                Button("停止排隊") {
+                    window.cancelQueue()
+                }
+                .font(.caption)
+                .foregroundStyle(.red)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color(white: 0.12))
+        } else if window.isAwaitingResponse {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(.gray)
+                Text("等待回應…")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.gray)
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color(white: 0.12))
         }
     }
 }

@@ -1,20 +1,29 @@
 import Foundation
 import SwiftTerm
 
-/// Outcome of submitting the editor's current draft (see submitDraft()).
-enum SubmitOutcome {
-    /// Sent immediately (empty draft -> bare CR, or a single line).
-    case sent
-    /// Multi-line draft: the view must ask the user first; nothing was
-    /// sent and the draft is untouched.
-    case needsConfirmation([String])
-}
-
 /// One open terminal window in the app, bound to one session on the agent.
 ///
 /// Threading: instances are only touched on the main thread (SwiftUI views,
 /// TerminalViewDelegate callbacks and AgentClient's main-queue message
 /// handling), so no locking is needed.
+///
+/// Input model (1.3.0): the terminal view itself is the keyboard surface
+/// (live mode) — keystrokes go straight to the agent, exactly like a real
+/// CMD window. The only phone-side input machinery left is the multi-line
+/// paste queue: when the user pastes several lines through the function
+/// bar's 貼上 button, TerminalTabView asks for confirmation first and the
+/// lines are then sent one by one, waiting for the shell prompt between
+/// lines (see the prompt detection below). The PC never shows a paste
+/// warning because the agent receives the lines as ordinary typed input.
+///
+/// Output model: every byte received is kept in a local ring buffer
+/// (last ~2 MB, mirroring the agent's). A terminal view that is created
+/// fresh — first display, or a recreation after SwiftUI dismantled the
+/// old one — is rebuilt by feeding it the whole local buffer, so window
+/// switching and view churn never lose content. (The agent replays its
+/// own buffer only once per connection, so the app cannot rely on
+/// re-attach to rebuild a view mid-connection; the local buffer is what
+/// makes rebuilds always possible.)
 final class SessionWindow: ObservableObject, Identifiable {
     let session: SessionInfo
     var id: String { session.id }
@@ -24,9 +33,19 @@ final class SessionWindow: ObservableObject, Identifiable {
     /// The SwiftTerm view currently rendering this window, if any.
     weak var terminalView: TerminalView?
 
-    /// Output received while no view was attached yet; flushed on attach.
-    private var pending: [UInt8] = []
-    private let pendingLimit = 512 * 1024
+    /// The view instance the local buffer has already been fed into.
+    /// A different instance appearing in attachView() means the old
+    /// view is gone and this one starts blank: rebuild it from the
+    /// local buffer.
+    private weak var fedView: TerminalView?
+
+    /// All output received for this session, capped at ~2 MB. When the
+    /// cap is exceeded the front is cut at a line boundary so a rebuild
+    /// never starts in the middle of a line (it may start mid escape
+    /// sequence in pathological cases; the visible effect is at most a
+    /// garbled first line, same trade-off the agent's replay makes).
+    private var localBuffer: [UInt8] = []
+    private let localBufferLimit = 2 * 1024 * 1024
 
     /// True once any output has been shown. Used before a re-attach: the
     /// screen is cleared first so the replayed scrollback replaces the old
@@ -37,47 +56,35 @@ final class SessionWindow: ObservableObject, Identifiable {
     var lastCols: Int = 80
     var lastRows: Int = 24
 
-    // MARK: - Line-mode input (1.1.0)
-    //
-    // Since 1.1.0 the terminal view is display-only. Keystrokes are edited
-    // locally in the command editor (CommandInputView) and only leave the
-    // phone when the user presses Return:
-    //   - empty draft  -> a bare "\r"
-    //   - single line  -> line + "\r", recorded in the local history
-    //   - multiple lines -> the view asks for confirmation, then the
-    //     lines are queued: one line is sent, and the next one is only
-    //     sent after the shell prompt comes back (see the prompt
-    //     detection below). The PC never shows a paste warning because
-    //     the agent receives the lines as ordinary typed input.
-    // The accessory keys (Esc, Ctrl+C, ...) bypass line mode on purpose:
-    // they must act on a running program immediately.
-
     /// Wired by AgentClient when the window is created: sends raw text to
     /// this window's session on the agent.
     var inputSender: ((String) -> Void)?
 
-    /// The command editor's current text for this window. Kept in memory
-    /// only; never persisted.
-    var draftText: String = ""
+    /// Tail of the decoded output, for the grid card's text preview.
+    /// Kept raw (escape sequences included); previewLines strips them.
+    @Published private(set) var recentRawText: String = ""
+    private let recentRawLimit = 6000
 
-    /// Bumped whenever the model changes the draft programmatically
-    /// (submit / queue confirmation), so the editor view can re-sync.
-    @Published private(set) var draftVersion: Int = 0
+    /// Last few non-empty output lines, escape sequences stripped —
+    /// the grid card's preview of what this window is showing.
+    var previewLines: [String] {
+        let plain = stripANSIEscapes(recentRawText)
+            .replacingOccurrences(of: "\r", with: "")
+        return plain
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .suffix(3)
+    }
 
-    // Command history: sent lines only, memory only. The app forgets
-    // everything when it terminates — deliberate, for safety.
-    private(set) var commandHistory: [String] = []
-    private var historyIndex: Int?
-    private var draftBeforeHistory: String?
-
-    /// True after a line has been sent (single-line submit, bare CR, or
-    /// a queued line going out) until the first output chunk comes
-    /// back. Drives the 「等待回應…」 spinner in the status area. The
-    /// accessory keys (sendImmediate) deliberately never set this:
-    /// they act on a running program and need no indicator.
+    /// True after input that ends a line has been sent (Enter in live
+    /// mode, or a queued paste line going out) until the first output
+    /// chunk comes back. Drives the 「等待回應…」 indicator in the
+    /// status strip. Accessory control keys (Esc, Ctrl+C, ...) never
+    /// set this: they act on a running program and need no indicator.
     @Published private(set) var isAwaitingResponse: Bool = false
 
-    // Multi-line queue state.
+    // Multi-line paste queue state.
     @Published private(set) var isQueueActive: Bool = false
     @Published private(set) var queueProgressText: String?
     private var pendingLines: [String] = []
@@ -119,10 +126,14 @@ final class SessionWindow: ObservableObject, Identifiable {
 
     func attachView(_ view: TerminalView) {
         terminalView = view
-        if !pending.isEmpty {
-            let buffered = pending
-            pending.removeAll()
-            view.feed(byteArray: buffered[...])
+        if fedView !== view {
+            // A fresh view starts blank: rebuild it from everything
+            // received so far. (The same instance re-attaching still
+            // holds its content and must not be fed twice.)
+            fedView = view
+            if !localBuffer.isEmpty {
+                view.feed(byteArray: localBuffer[...])
+            }
         }
     }
 
@@ -134,79 +145,95 @@ final class SessionWindow: ObservableObject, Identifiable {
 
     func feed(_ bytes: ArraySlice<UInt8>) {
         guard !bytes.isEmpty else { return }
-        // Any output at all means the PC responded to the last line.
+        // Any output at all means the PC responded to the last input.
         isAwaitingResponse = false
         hasReceivedOutput = true
-        observeOutput(String(decoding: bytes, as: UTF8.self))
-        if let view = terminalView {
-            view.feed(byteArray: bytes)
-        } else {
-            pending.append(contentsOf: bytes)
-            if pending.count > pendingLimit {
-                pending.removeFirst(pending.count - pendingLimit)
-            }
+        let text = String(decoding: bytes, as: UTF8.self)
+        observeOutput(text)
+        appendRecentRaw(text)
+        localBuffer.append(contentsOf: bytes)
+        if localBuffer.count > localBufferLimit {
+            trimLocalBuffer()
         }
+        terminalView?.feed(byteArray: bytes)
     }
 
     func feed(text: String) {
         feed(Array(text.utf8)[...])
     }
 
+    /// Drop the oldest bytes so the buffer fits its cap, cutting at the
+    /// first line boundary after the excess so a rebuild starts cleanly
+    /// at the beginning of a line.
+    private func trimLocalBuffer() {
+        let excess = localBuffer.count - localBufferLimit
+        var cut = excess
+        while cut < localBuffer.count, localBuffer[cut] != 0x0A {
+            cut += 1
+        }
+        if cut < localBuffer.count {
+            cut += 1 // consume the newline itself
+        } else {
+            cut = excess
+        }
+        localBuffer.removeFirst(cut)
+    }
+
+    private func appendRecentRaw(_ text: String) {
+        recentRawText += text
+        if recentRawText.count > recentRawLimit {
+            recentRawText = String(recentRawText.suffix(recentRawLimit))
+        }
+    }
+
+    /// Append a phone-side note at the tail of this window's content
+    /// (used for `window_alert`: a program in this session opened a
+    /// window on the PC desktop). The note goes into the local buffer
+    /// and the live view exactly like received output, so it survives
+    /// view rebuilds and is still there when the user returns to this
+    /// window later — but it is NOT agent output: it skips the
+    /// prompt-detection tail and the awaiting-response state, and
+    /// nothing is ever sent back to the agent.
+    func appendLocalNote(_ text: String) {
+        let line = "\r\n" + text + "\r\n"
+        hasReceivedOutput = true
+        appendRecentRaw(line)
+        let bytes = Array(line.utf8)
+        localBuffer.append(contentsOf: bytes)
+        if localBuffer.count > localBufferLimit {
+            trimLocalBuffer()
+        }
+        terminalView?.feed(text: line)
+    }
+
     /// Clear the visible screen and scrollback. Called right before a
     /// re-attach so the agent's scrollback replay starts from a blank
     /// terminal and reads as one continuous, up-to-date stream.
     func clearScreen() {
-        pending.removeAll()
+        localBuffer.removeAll()
+        recentRawText = ""
         // The detection tail must only contain post-replay output.
         outputTail.removeAll()
         terminalView?.feed(text: "\u{1B}[3J\u{1B}[2J\u{1B}[H")
     }
 
-    // MARK: - Sending (line mode)
+    // MARK: - Sending
 
-    /// Send one line right now: the line plus CR, recorded in history.
-    /// Used for single-line submits. While a queue is waiting for a
-    /// prompt this is treated as immediate input to the running program
-    /// and does not disturb the queue.
-    func sendLine(_ line: String) {
-        recordHistory(line)
+    /// Note that line-ending input (Enter) went out, so the status
+    /// strip can show 「等待回應…」 until output returns. Called from
+    /// the terminal delegate when live keystrokes contain a CR.
+    func markAwaitingResponse() {
         isAwaitingResponse = true
-        inputSender?(line + "\r")
     }
 
-    /// Send raw text right now, bypassing line mode and history.
-    /// For the accessory keys (Esc, Tab, Ctrl+C, Ctrl+Z).
+    /// Send raw text right now. For the function bar's control keys
+    /// (Esc, Tab, Ctrl+C, Ctrl+Z, arrows) and single-line pastes.
     func sendImmediate(_ text: String) {
         inputSender?(text)
     }
 
-    /// Handle Return in the command editor.
-    func submitDraft() -> SubmitOutcome {
-        let raw = draftText
-        if raw.isEmpty {
-            isAwaitingResponse = true
-            inputSender?("\r")
-            return .sent
-        }
-        var lines = raw.components(separatedBy: "\n")
-        if lines.count > 1, lines.last == "" {
-            lines.removeLast()
-        }
-        guard lines.count > 1 else {
-            sendLine(lines.first ?? "")
-            draftText = ""
-            draftVersion += 1
-            return .sent
-        }
-        return .needsConfirmation(lines)
-    }
-
-    /// The user confirmed the multi-line alert: queue the lines.
+    /// The user confirmed the multi-line paste alert: queue the lines.
     func confirmQueue(_ lines: [String]) {
-        draftText = ""
-        draftVersion += 1
-        historyIndex = nil
-        draftBeforeHistory = nil
         if !isQueueActive {
             queueTotal = 0
             queueSent = 0
@@ -233,7 +260,6 @@ final class SessionWindow: ObservableObject, Identifiable {
     private func pumpQueue() {
         guard !lineInFlight, !pendingLines.isEmpty else { return }
         let line = pendingLines.removeFirst()
-        recordHistory(line)
         activitySeen = false
         lineInFlight = true
         queueSent += 1
@@ -248,44 +274,6 @@ final class SessionWindow: ObservableObject, Identifiable {
         } else {
             queueProgressText = nil
         }
-    }
-
-    // MARK: - Command history
-
-    private func recordHistory(_ line: String) {
-        historyIndex = nil
-        draftBeforeHistory = nil
-        guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { return }
-        if commandHistory.last != line {
-            commandHistory.append(line)
-        }
-    }
-
-    /// Accessory ↑: fill the editor with the previous sent line.
-    /// Returns nil when there is nothing to fill in.
-    func historyBack() -> String? {
-        guard !commandHistory.isEmpty else { return nil }
-        if historyIndex == nil {
-            draftBeforeHistory = draftText
-            historyIndex = commandHistory.count - 1
-        } else if historyIndex! > 0 {
-            historyIndex! -= 1
-        }
-        return commandHistory[historyIndex!]
-    }
-
-    /// Accessory ↓: move towards newer lines; stepping past the newest
-    /// one restores the draft the user had before browsing history.
-    func historyForward() -> String? {
-        guard let index = historyIndex else { return nil }
-        if index < commandHistory.count - 1 {
-            historyIndex = index + 1
-            return commandHistory[index + 1]
-        }
-        historyIndex = nil
-        let draft = draftBeforeHistory ?? ""
-        draftBeforeHistory = nil
-        return draft
     }
 
     // MARK: - Prompt detection (queue completion)

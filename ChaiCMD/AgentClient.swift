@@ -34,6 +34,42 @@ final class AgentClient: ObservableObject {
     /// Terminal windows currently open in this app.
     @Published var windows: [SessionWindow] = []
     @Published var activeWindowID: String?
+    /// The window the user has entered from the terminal tab's grid
+    /// (1.3.0). nil means the grid itself is on screen. Set by
+    /// openWindow/activate, cleared by exitToGrid() and when the
+    /// entered window is closed.
+    @Published var enteredWindowID: String?
+    /// Finished sessions' transcript metadata from the agent's
+    /// `history_list` (1.3.0). The bytes live on the PC; see
+    /// fetchHistoryContent(id:).
+    @Published var historyRecords: [HistoryRecord] = []
+    /// Whether the connected agent speaks the history protocol:
+    /// nil = not asked yet / no answer yet, true = answered,
+    /// false = errored or timed out (older agent). Old agents ignore
+    /// unknown message types per PROTOCOL.md, so "no answer" is the
+    /// expected old-agent behaviour and is detected by timeout.
+    @Published var historySupported: Bool?
+    /// The latest desktop-window alert from the agent (`window_alert`)
+    /// waiting to be seen. ContentView renders it as a top banner; it
+    /// auto-dismisses after a few seconds (windowAlertDismissItem) or
+    /// when tapped (dismissWindowAlert()). A newer alert replaces one
+    /// still on screen and restarts the timer.
+    @Published var pendingWindowAlert: WindowAlert?
+    private var windowAlertDismissItem: DispatchWorkItem?
+    /// Dedup for window alerts, keyed "sessionId|processName" -> when
+    /// that key last produced a banner. The agent already sends one
+    /// alert per window, but a tool flapping windows open must not
+    /// spam banners: within the dedup window only the first alert for
+    /// a key is kept (see handleWindowAlert).
+    private var recentWindowAlertKeys: [String: Date] = [:]
+    private static let windowAlertDedupWindow: TimeInterval = 10
+    private static let windowAlertBannerDuration: TimeInterval = 6
+    /// Transcript bytes fetched with `history_get`, by record id.
+    @Published var historyContents: [String: Data] = [:]
+    /// Record ids whose `history_get` is still in flight.
+    @Published var historyLoadingIDs: Set<String> = []
+    private var historyRequestOutstanding = false
+    private var historyTimeoutItem: DispatchWorkItem?
     /// Flattened agent info from auth_ok (e.g. name / version / hostname).
     @Published var agentInfo: [(key: String, value: String)] = []
     @Published var lastError: String?
@@ -138,6 +174,23 @@ final class AgentClient: ObservableObject {
         pendingManualPassword = nil
         usedStoredPassword = false
         pendingCreateKind = nil
+        // A new connection starts from a clean slate for resizes (the
+        // agent's ConPTY sizes are per-connection state) and for
+        // history (a different agent may hold different transcripts).
+        lastSentSizes.removeAll()
+        for item in resizeWorkItems.values { item.cancel() }
+        resizeWorkItems.removeAll()
+        historyRecords = []
+        historyContents = [:]
+        historyLoadingIDs = []
+        historySupported = nil
+        historyRequestOutstanding = false
+        historyTimeoutItem?.cancel()
+        historyTimeoutItem = nil
+        pendingWindowAlert = nil
+        windowAlertDismissItem?.cancel()
+        windowAlertDismissItem = nil
+        recentWindowAlertKeys.removeAll()
     }
 
     private func receiveLoop() async {
@@ -177,7 +230,16 @@ final class AgentClient: ObservableObject {
         receiveTask = nil
         socket = nil
         attachedIDs.removeAll()
+        // The next connection must re-send terminal sizes: the agent
+        // considers its ConPTY state gone with this socket.
+        lastSentSizes.removeAll()
+        for item in resizeWorkItems.values { item.cancel() }
+        resizeWorkItems.removeAll()
         needsAuth = false
+        // A banner about the dead connection's PC would be stale.
+        pendingWindowAlert = nil
+        windowAlertDismissItem?.cancel()
+        windowAlertDismissItem = nil
         if state != .disconnected {
             state = .failed("連線中斷：\(error.localizedDescription)")
         }
@@ -285,13 +347,119 @@ final class AgentClient: ObservableObject {
             }
             attachedIDs.remove(sessionID)
 
+        case "window_alert":
+            // A process in a session's tree opened a visible window
+            // on the PC desktop (agent 1.1.0's window watcher).
+            if let alert = WindowAlert(json: dict) {
+                handleWindowAlert(alert)
+            }
+
+        case "history", "history_list":
+            // Response to `history_list`: the agent sends type
+            // "history" with a "history" array (the alias and other
+            // array keys are accepted defensively). An old agent never
+            // sends this at all — see the timeout in requestHistory().
+            historyRequestOutstanding = false
+            historyTimeoutItem?.cancel()
+            historyTimeoutItem = nil
+            historySupported = true
+            let raw = (dict["history"] as? [[String: Any]])
+                ?? (dict["records"] as? [[String: Any]])
+                ?? (dict["sessions"] as? [[String: Any]])
+                ?? []
+            historyRecords = raw.compactMap(HistoryRecord.init(json:))
+                .sorted { $0.startedAt > $1.startedAt }
+
+        case "history_data", "history_get":
+            // Response to `history_get`: full transcript bytes, base64.
+            if let id = dict["id"] as? String {
+                historyLoadingIDs.remove(id)
+                if let base64 = dict["data"] as? String,
+                   let data = Data(base64Encoded: base64) {
+                    historyContents[id] = data
+                }
+            }
+
         case "error":
             pendingCreateKind = nil
+            if historyRequestOutstanding {
+                // An agent that answers unknown types with an error
+                // (instead of ignoring them) predates the history
+                // protocol.
+                historyRequestOutstanding = false
+                historyTimeoutItem?.cancel()
+                historyTimeoutItem = nil
+                if historySupported == nil { historySupported = false }
+            }
+            // A failed history_get leaves the detail view hanging;
+            // clear its loading state so it can offer a retry. History
+            // errors are not tied to a session (the agent sends them
+            // without a sessionId); session errors leave history
+            // fetches alone.
+            if (dict["sessionId"] as? String)?.isEmpty ?? true {
+                historyLoadingIDs.removeAll()
+            }
             lastError = (dict["message"] as? String) ?? "agent 回報未知的錯誤"
 
         default:
             break
         }
+    }
+
+    /// A process in a session's tree opened a visible window on the
+    /// PC desktop. Two displays, in parallel:
+    ///   1. the global banner (pendingWindowAlert, rendered by
+    ///      ContentView) — seen immediately, wherever the user is;
+    ///   2. a local note appended to the tail of the source
+    ///      session's terminal (SessionWindow.appendLocalNote) — so
+    ///      it is still on record when the user returns to that
+    ///      window later. The note is phone-side only and is never
+    ///      sent to the agent.
+    /// Alerts for the same session + process within the dedup window
+    /// are dropped entirely (neither display repeats), so a flapping
+    /// tool cannot wash the screen with banners.
+    private func handleWindowAlert(_ alert: WindowAlert) {
+        let key = "\(alert.sessionID)|\(alert.processName)"
+        let now = Date()
+        recentWindowAlertKeys = recentWindowAlertKeys.filter {
+            now.timeIntervalSince($0.value) < Self.windowAlertDedupWindow
+        }
+        guard recentWindowAlertKeys[key] == nil else { return }
+        recentWindowAlertKeys[key] = now
+
+        pendingWindowAlert = alert
+        windowAlertDismissItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            // Only clear if this alert is still the one on screen (a
+            // newer alert may have replaced it and restarted the
+            // timer; its own item owns the dismissal then).
+            if self?.pendingWindowAlert?.id == alert.id {
+                self?.pendingWindowAlert = nil
+            }
+        }
+        windowAlertDismissItem = item
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + Self.windowAlertBannerDuration,
+            execute: item
+        )
+
+        if let window = windows.first(where: { $0.id == alert.sessionID }) {
+            let time = alert.at.formatted(date: .omitted, time: .shortened)
+            var note = "⚠️ [手機提示] \(alert.processName) 在電腦上開了視窗"
+            if !alert.windowTitle.isEmpty {
+                note += "：「\(alert.windowTitle)」"
+            }
+            note += "（\(time)）"
+            window.appendLocalNote(note)
+        }
+    }
+
+    /// Tap on the banner: dismiss it now instead of waiting for the
+    /// auto-dismiss timer.
+    func dismissWindowAlert() {
+        windowAlertDismissItem?.cancel()
+        windowAlertDismissItem = nil
+        pendingWindowAlert = nil
     }
 
     private func upsertSession(_ info: SessionInfo) {
@@ -333,6 +501,36 @@ final class AgentClient: ObservableObject {
         sendJSON(["type": "list"])
     }
 
+    /// Ask the agent for the finished sessions' transcript metadata.
+    /// An agent without the history protocol ignores the unknown
+    /// message type (PROTOCOL.md) and never answers, so a timeout
+    /// marks it unsupported and the history tab explains instead of
+    /// spinning forever.
+    func requestHistory() {
+        guard isAuthenticated else { return }
+        historyRequestOutstanding = true
+        sendJSON(["type": "history_list"])
+        historyTimeoutItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.historyRequestOutstanding else { return }
+            self.historyRequestOutstanding = false
+            if self.historySupported == nil {
+                self.historySupported = false
+            }
+        }
+        historyTimeoutItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: item)
+    }
+
+    /// Fetch one transcript's full bytes (the answer arrives as
+    /// `history_data` and lands in historyContents).
+    func fetchHistoryContent(id: String) {
+        if historyContents[id] != nil || historyLoadingIDs.contains(id) { return }
+        guard isAuthenticated else { return }
+        historyLoadingIDs.insert(id)
+        sendJSON(["type": "history_get", "id": id])
+    }
+
     /// The shell kind whose `create` request is still waiting for the
     /// agent's `created` / `error` reply. Drives the spinner on the
     /// new-window entry points and blocks duplicate create taps.
@@ -348,11 +546,13 @@ final class AgentClient: ObservableObject {
 
     // MARK: - Windows
 
-    /// Open (or focus) the terminal window for a session.
+    /// Open (or focus) the terminal window for a session, and enter
+    /// it (the terminal tab leaves the grid and shows this window).
     @discardableResult
     func openWindow(for info: SessionInfo, attach: Bool = true) -> SessionWindow {
         if let existing = windows.first(where: { $0.id == info.id }) {
             activeWindowID = existing.id
+            enteredWindowID = existing.id
             if attach { attachWindow(existing) }
             return existing
         }
@@ -360,6 +560,7 @@ final class AgentClient: ObservableObject {
         wireInputSender(window)
         windows.append(window)
         activeWindowID = window.id
+        enteredWindowID = window.id
         if attach { attachWindow(window) }
         return window
     }
@@ -368,7 +569,19 @@ final class AgentClient: ObservableObject {
     /// connection has not attached it yet.
     func activate(_ window: SessionWindow) {
         activeWindowID = window.id
+        enteredWindowID = window.id
         attachWindow(window)
+    }
+
+    /// Back to the terminal tab's window grid. The windows themselves
+    /// stay open and keep running on the PC.
+    func exitToGrid() {
+        enteredWindowID = nil
+    }
+
+    /// The window currently entered from the grid, if it still exists.
+    var enteredWindow: SessionWindow? {
+        windows.first { $0.id == enteredWindowID }
     }
 
     /// Attach this connection to a session. The agent answers with the
@@ -386,15 +599,22 @@ final class AgentClient: ObservableObject {
     }
 
     /// Close a window in the app. For a running session this also asks
-    /// the agent to end the session.
+    /// the agent to end the session. Closing the entered window
+    /// returns the terminal tab to the grid.
     func closeWindow(_ window: SessionWindow) {
         if window.session.isRunning, isAuthenticated {
             sendJSON(["type": "close", "sessionId": window.id])
         }
         attachedIDs.remove(window.id)
+        lastSentSizes.removeValue(forKey: window.id)
+        resizeWorkItems[window.id]?.cancel()
+        resizeWorkItems.removeValue(forKey: window.id)
         windows.removeAll { $0.id == window.id }
         if activeWindowID == window.id {
             activeWindowID = windows.last?.id
+        }
+        if enteredWindowID == window.id {
+            enteredWindowID = nil
         }
         requestSessions()
     }
@@ -418,12 +638,55 @@ final class AgentClient: ObservableObject {
         }
     }
 
+    /// The last size actually forwarded to the agent, per session,
+    /// and the pending coalescing work items (see sendResize).
+    private var lastSentSizes: [String: (cols: Int, rows: Int)] = [:]
+    private var resizeWorkItems: [String: DispatchWorkItem] = [:]
+
+    /// Forward a terminal size to the agent — COALESCED (1.3.0).
+    ///
+    /// SwiftTerm reports a new size for every layout pass, and a
+    /// keyboard show/hide animation sweeps the height through dozens
+    /// of intermediate row counts. Forwarding each one makes the
+    /// agent resize the ConPTY each time, and conhost repaints its
+    /// (top-anchored) viewport on every resize while the local buffer
+    /// reflows bottom-anchored — during the storm the two models
+    /// disagree and scrollback lines pulled into the viewport are
+    /// overwritten by repaints, which is how whole screens of earlier
+    /// output (the banner, an `ipconfig`) vanished in 1.2.0.
+    ///
+    /// So: remember the latest size, and only send it once it has
+    /// been stable for 300 ms and actually differs from what the
+    /// agent was last told. One keyboard toggle now costs exactly one
+    /// ConPTY resize, at the final size. The local view still resizes
+    /// itself immediately on every layout pass (that is its own
+    /// layoutSubviews behaviour and is lossless at these volumes), so
+    /// nothing on screen waits for the debounce.
     func sendResize(sessionID: String, cols: Int, rows: Int) {
         if let window = windows.first(where: { $0.id == sessionID }) {
             window.lastCols = cols
             window.lastRows = rows
         }
         guard isAuthenticated, attachedIDs.contains(sessionID) else { return }
-        sendJSON(["type": "resize", "sessionId": sessionID, "cols": cols, "rows": rows])
+        resizeWorkItems[sessionID]?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if let sent = self.lastSentSizes[sessionID],
+               sent.cols == cols, sent.rows == rows {
+                return
+            }
+            guard self.isAuthenticated,
+                  self.attachedIDs.contains(sessionID)
+            else { return }
+            self.lastSentSizes[sessionID] = (cols: cols, rows: rows)
+            self.sendJSON([
+                "type": "resize",
+                "sessionId": sessionID,
+                "cols": cols,
+                "rows": rows,
+            ])
+        }
+        resizeWorkItems[sessionID] = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: item)
     }
 }

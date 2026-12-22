@@ -119,6 +119,78 @@ struct ContentView: View {
                 onCancel: cancelPasswordPrompt
             )
         }
+        // Desktop-window alerts from the agent (window_alert): a
+        // global banner over whichever tab is showing. It is a plain
+        // overlay view — it never becomes first responder, so it does
+        // not steal the terminal's keyboard focus while the user is
+        // typing; AgentClient auto-dismisses it after a few seconds,
+        // and tapping it dismisses it early.
+        .overlay(alignment: .top) {
+            if let alert = client.pendingWindowAlert {
+                WindowAlertBanner(client: client, alert: alert) {
+                    client.dismissWindowAlert()
+                }
+                .padding(.horizontal, 12)
+                // The overlay sits on the full-screen TabView, whose
+                // frame runs under the status bar; the safe-area
+                // padding keeps the banner below it.
+                .safeAreaPadding(.top, 8)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: client.pendingWindowAlert)
+    }
+}
+
+/// Banner for an agent `window_alert`: a program running in one of
+/// the sessions opened a window on the PC desktop (e.g. a downloaded
+/// tool that spawns its own console with `start`). The phone cannot
+/// see that window — this banner, plus the note AgentClient appends
+/// to the session's terminal, is how the user learns it happened.
+private struct WindowAlertBanner: View {
+    @ObservedObject var client: AgentClient
+    let alert: WindowAlert
+    let onDismiss: () -> Void
+
+    /// 「來自 CMD 視窗」 — the shell of the session the alert came
+    /// from, when that session is still known.
+    private var sourceText: String {
+        let shell = client.sessions.first { $0.id == alert.sessionID }?.shell.label
+            ?? client.windows.first { $0.id == alert.sessionID }?.session.shell.label
+        if let shell {
+            return "來自 \(shell) 視窗"
+        }
+        return "來自電腦上的視窗"
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text("⚠️")
+                .font(.subheadline)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(alert.processName) 在電腦上開了視窗")
+                    .font(.subheadline.weight(.semibold))
+                if !alert.windowTitle.isEmpty {
+                    Text(alert.windowTitle)
+                        .font(.subheadline)
+                        .lineLimit(2)
+                }
+                Text(sourceText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(Color.orange.opacity(0.55), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+        .contentShape(Rectangle())
+        .onTapGesture { onDismiss() }
     }
 }
 
